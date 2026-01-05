@@ -355,3 +355,69 @@ export function advanceButton(input: {
   if (idx === -1) throw new Error("btnId not in players");
   return ids[(idx + 1) % ids.length];
 }
+
+export function startNextHand(input: {
+  players: { id: string; stack: number }[];
+  btnId: string;
+  sb: number;
+  bb: number;
+  ante?: number;
+  chipUnit?: number;
+}): PreflopState {
+  const ante = input.ante ?? 0;
+  const chipUnit = input.chipUnit ?? 1;
+
+  const nextBtnId = advanceButton({ players: input.players, btnId: input.btnId });
+  const ids = input.players.map((p) => p.id);
+
+  const sbId = ((): string => {
+    // SB is seat after BTN
+    const idx = ids.indexOf(nextBtnId);
+    if (idx === -1) throw new Error("btnId not in players");
+    return ids[(idx + 1) % ids.length];
+  })();
+
+  const bbId = ((): string => {
+    const idx = ids.indexOf(sbId);
+    return ids[(idx + 1) % ids.length];
+  })();
+
+  // clone players + init status
+  const players = input.players.map((p) => ({ ...p, status: "active" as const }));
+
+  // apply forced bets with BB-ante-single spec:
+  // - SB pays sb
+  // - BB pays bb + ante
+  for (const p of players) {
+    let due = 0;
+    if (p.id === sbId) due = input.sb;
+    else if (p.id === bbId) due = input.bb + ante;
+
+    if (due > 0) {
+      const paid = Math.max(0, Math.min(p.stack, due));
+      p.stack -= paid;
+      if (paid < due) p.status = "allin";
+    }
+  }
+
+  // committed: only SB/BB (ante not tracked in committed)
+  const committed: Record<string, number> = {};
+  for (const p of players) committed[p.id] = 0;
+  committed[sbId] = input.sb;
+  committed[bbId] = input.bb;
+
+  const base: PreflopState = {
+    street: "preflop",
+    btnId: nextBtnId,
+    sbId,
+    bbId,
+    chipUnit,
+    potAtStreetStart: input.sb + input.bb + ante,
+    lastRaiseSize: input.bb,
+    actorId: null,
+    players,
+    committed,
+  };
+
+  return { ...base, actorId: getFirstPreflopActorId(base) };
+}
