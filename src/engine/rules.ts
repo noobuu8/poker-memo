@@ -139,14 +139,12 @@ export type PlayerState = {
 
 export type PreflopState = {
   street: "preflop";
+  btnId: string;
   sbId: string;
   bbId: string;
   chipUnit: number;
 
-  // A: used for bet% base (fixed at street start)
   potAtStreetStart: number;
-
-  // min-raise tracking
   lastRaiseSize: number;
 
   players: PlayerState[];
@@ -155,12 +153,13 @@ export type PreflopState = {
 
 export function initPreflopRound(input: {
   players: { id: string; stack: number }[];
+  btnId: string;
   sbId: string;
   bbId: string;
   sb: number;
   bb: number;
-  ante?: number;      // A: affects potAtStreetStart only
-  chipUnit?: number;  // rounding unit
+  ante?: number;
+  chipUnit?: number;
 }): PreflopState {
   const committed: Record<string, number> = {};
   for (const p of input.players) committed[p.id] = 0;
@@ -173,11 +172,12 @@ export function initPreflopRound(input: {
 
   return {
     street: "preflop",
+    btnId: input.btnId,
     sbId: input.sbId,
     bbId: input.bbId,
     chipUnit,
     potAtStreetStart: input.sb + input.bb + ante,
-    lastRaiseSize: input.bb, // simple + stable: initial min-raise = BB
+    lastRaiseSize: input.bb,
     players: input.players.map((p) => ({ ...p, status: "active" })),
     committed,
   };
@@ -204,7 +204,7 @@ export type Action =
   | { type: "fold"; actorId: string }
   | { type: "call"; actorId: string }
   | { type: "check"; actorId: string }
-  | { type: "raiseTo"; actorId: string; amount: number } // amount = target max committed
+  | { type: "raiseTo"; actorId: string; amount: number }
   | { type: "allin"; actorId: string };
 
 export function applyAction(state: PreflopState, action: Action): PreflopState {
@@ -231,11 +231,10 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
   }
 
   if (action.type === "call") {
-    const due = toCall;
-    const paid = Math.max(0, Math.min(actor.stack, due));
+    const paid = Math.max(0, Math.min(actor.stack, toCall));
     actor.stack -= paid;
     committed[action.actorId] = actorCommitted + paid;
-    if (paid < due) actor.status = "allin";
+    if (paid < toCall) actor.status = "allin";
     return { ...state, players, committed };
   }
 
@@ -245,29 +244,22 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     committed[action.actorId] = actorCommitted + paid;
     actor.status = "allin";
 
-    // If this all-in increases max, decide whether it updates lastRaiseSize:
-    // minimal rule: treat it as a raise and update lastRaiseSize by the increase.
     const newMax = Math.max(...Object.values(committed));
     if (newMax > currentMax) {
-      state = { ...state, lastRaiseSize: newMax - currentMax };
+      return { ...state, players, committed, lastRaiseSize: newMax - currentMax };
     }
     return { ...state, players, committed };
   }
 
   // raiseTo
   const target = action.amount;
-
   if (!Number.isFinite(target) || target <= currentMax) {
     throw new Error("raiseTo amount must be > current max committed");
   }
 
-  // enforce rounding to chipUnit (UI should already do this, but engine enforces safety)
   const roundedTarget = roundToChipUnit(target, state.chipUnit);
-
   const raiseSize = roundedTarget - currentMax;
 
-  // min-raise enforcement (simple, stable)
-  // If player cannot cover full raiseTo, they should use allin instead.
   if (raiseSize < state.lastRaiseSize) {
     throw new Error("raiseTo below minimum raise");
   }
@@ -280,7 +272,6 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
   actor.stack -= due;
   committed[action.actorId] = actorCommitted + due;
 
-  // update lastRaiseSize
   return { ...state, players, committed, lastRaiseSize: raiseSize };
 }
 
@@ -288,8 +279,50 @@ export function isBettingRoundComplete(state: PreflopState): boolean {
   const toCall = deriveToCallMap(state);
   for (const p of state.players) {
     if (p.status === "folded") continue;
-    if (p.status === "allin") continue; // important: all-in is treated as satisfied
+    if (p.status === "allin") continue;
     if (toCall[p.id] !== 0) return false;
   }
   return true;
+}
+
+/* =========================
+   BUTTON / ACTOR FLOW
+========================= */
+
+export function advanceButton(input: {
+  players: { id: string }[];
+  btnId: string;
+}): string {
+  const ids = input.players.map((p) => p.id);
+  const idx = ids.indexOf(input.btnId);
+  if (idx === -1) throw new Error("btnId not in players");
+  return ids[(idx + 1) % ids.length];
+}
+
+function nextIdCircular(ids: string[], fromId: string): string {
+  const idx = ids.indexOf(fromId);
+  if (idx === -1) throw new Error("id not in list");
+  return ids[(idx + 1) % ids.length];
+}
+
+export function getFirstPreflopActorId(state: PreflopState): string {
+  const ids = state.players.map((p) => p.id);
+  // first actor preflop = seat after BB
+  return nextIdCircular(ids, state.bbId);
+}
+
+export function getNextActorId(state: PreflopState, currentActorId: string): string | null {
+  if (isBettingRoundComplete(state)) return null;
+
+  const ids = state.players.map((p) => p.id);
+  let next = nextIdCircular(ids, currentActorId);
+
+  // skip folded/allin players
+  for (let i = 0; i < ids.length; i++) {
+    const p = state.players.find((x) => x.id === next)!;
+    if (p.status !== "folded" && p.status !== "allin") return next;
+    next = nextIdCircular(ids, next);
+  }
+
+  return null;
 }
