@@ -148,7 +148,6 @@ export type PreflopState = {
   potAtStreetStart: number;
   lastRaiseSize: number;
 
-  // exact posted amounts (NO GUESSING)
   posted: { sb: number; bb: number; ante: number };
 
   actorId: string | null;
@@ -157,7 +156,7 @@ export type PreflopState = {
   committed: Record<string, number>;
 };
 
-function nextIdCircular(ids: string[], fromId: string): string {
+export function nextIdCircular(ids: string[], fromId: string): string {
   const idx = ids.indexOf(fromId);
   if (idx === -1) throw new Error("id not in list");
   return ids[(idx + 1) % ids.length];
@@ -272,19 +271,18 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     return { ...state, players, committed };
   }
 
-  const target = action.amount;
+  const target = roundToChipUnit(action.amount, state.chipUnit);
   if (!Number.isFinite(target) || target <= currentMax) {
     throw new Error("raiseTo amount must be > current max committed");
   }
 
-  const roundedTarget = roundToChipUnit(target, state.chipUnit);
-  const raiseSize = roundedTarget - currentMax;
+  const raiseSize = target - currentMax;
 
   if (raiseSize < state.lastRaiseSize) {
     throw new Error("raiseTo below minimum raise");
   }
 
-  const due = roundedTarget - actorCommitted;
+  const due = target - actorCommitted;
   if (actor.stack < due) {
     throw new Error("insufficient stack for raiseTo (use allin)");
   }
@@ -305,10 +303,7 @@ export function isBettingRoundComplete(state: PreflopState): boolean {
   return true;
 }
 
-export function getNextActorId(
-  state: PreflopState,
-  currentActorId: string
-): string | null {
+export function getNextActorId(state: PreflopState, currentActorId: string): string | null {
   if (isBettingRoundComplete(state)) return null;
 
   const ids = state.players.map((p) => p.id);
@@ -319,7 +314,6 @@ export function getNextActorId(
     if (p.status !== "folded" && p.status !== "allin") return next;
     next = nextIdCircular(ids, next);
   }
-
   return null;
 }
 
@@ -414,7 +408,7 @@ export function startNextHand(input: {
 }
 
 /* =========================
-   HAND STATE MACHINE (minimal)
+   STREET TRANSITION (preflop -> flop)
 ========================= */
 
 export type FlopSelectState = {
@@ -434,12 +428,19 @@ export type FlopState = {
   bbId: string;
   chipUnit: number;
 
+  participants: string[];
+
   potAtStreetStart: number;
   pot: number;
   board: [string, string, string];
 
   lastRaiseSize: number;
   actorId: string | null;
+
+  // postflop "one-lap" tracking
+  lastAggressorId: string | null;
+  lastActorId: string | null;
+  lastToActId: string | null;
 
   players: PlayerState[];
   committed: Record<string, number>;
@@ -486,16 +487,22 @@ function firstPostflopActorId(players: PlayerState[], sbId: string): string | nu
   return null;
 }
 
-export function selectFlopCards(
-  state: FlopSelectState,
-  board: [string, string, string]
-): FlopState {
-  if (state.street !== "flop_select") throw new Error("invalid state");
-
+export function selectFlopCards(state: FlopSelectState, board: [string, string, string]): FlopState {
   const committed: Record<string, number> = {};
   for (const p of state.players) committed[p.id] = 0;
 
   const actorId = firstPostflopActorId(state.players, state.sbId);
+
+  const participants = state.players
+    .filter((p) => p.status !== "folded")
+    .map((p) => p.id);
+
+  // lastToActId for "no bet" case: player just before first actor in seat order
+  const ids = state.players.map(p => p.id);
+  const lastToActId = actorId ? (() => {
+    const idx = ids.indexOf(actorId);
+    return ids[(idx - 1 + ids.length) % ids.length];
+  })() : null;
 
   return {
     street: "flop",
@@ -503,12 +510,227 @@ export function selectFlopCards(
     sbId: state.sbId,
     bbId: state.bbId,
     chipUnit: state.chipUnit,
+    participants,
     potAtStreetStart: state.pot,
     pot: state.pot,
     board,
     lastRaiseSize: 0,
     actorId,
+    lastAggressorId: null,
+    lastActorId: lastToActId,
+    lastToActId: lastToActId,
+    // important: enables check/check lap completion
     players: state.players.map((p) => ({ ...p })),
     committed,
   };
 }
+
+/* =========================
+   POSTFLOP BETTING (shared)
+========================= */
+
+export type PostflopAction =
+  | { type: "fold"; actorId: string }
+  | { type: "check"; actorId: string }
+  | { type: "call"; actorId: string }
+  | { type: "betTo"; actorId: string; amount: number }
+  | { type: "raiseTo"; actorId: string; amount: number }
+  | { type: "allin"; actorId: string };
+
+function getLastToActId(state: FlopState): string | null { return state.lastToActId; }
+
+function currentMaxCommittedPostflop(state: FlopState): number {
+  return Math.max(...state.participants.map((id) => state.committed[id] ?? 0));
+}
+
+function deriveToCallMapPostflop(state: FlopState): Record<string, number> {
+  const maxC = currentMaxCommittedPostflop(state);
+  const toCall: Record<string, number> = {};
+  for (const id of state.participants) {
+    const p = state.players.find((x) => x.id === id)!;
+    if (p.status === "folded") {
+      toCall[id] = 0;
+      continue;
+    }
+    toCall[id] = Math.max(0, maxC - (state.committed[id] ?? 0));
+  }
+  return toCall;
+}
+
+function isHandOverPostflop(state: FlopState): boolean {
+  const alive = state.participants.filter((id) => {
+    const p = state.players.find((x) => x.id === id);
+    return p && p.status !== "folded";
+  });
+  return alive.length <= 1;
+}
+
+
+function isBettingRoundCompletePostflop(state: FlopState): boolean {
+  if (isHandOverPostflop(state)) return true;
+
+  const maxC = currentMaxCommittedPostflop(state);
+
+    // No bet yet: HU shortcut
+  if (maxC === 0) {
+    // Heads-up: SB checks -> BB acts; BB checks ends the round.
+    if (state.participants.length === 2) {
+      return state.lastActorId === state.bbId;
+    }
+    // Multiway: fallback to lastToActId (set at street start)
+    const lastToAct = state.lastToActId;
+    return !!lastToAct && state.lastActorId === lastToAct;
+  }
+
+  // Bet exists: complete when action returns to last aggressor (and everyone has responded)
+  if (state.lastAggressorId && state.actorId === state.lastAggressorId) return true;
+
+  const toCall = deriveToCallMapPostflop(state);
+  for (const id of state.participants) {
+    const p = state.players.find((x) => x.id === id)!;
+    if (p.status === "folded") continue;
+    if (p.status === "allin") continue;
+    if ((toCall[id] ?? 0) !== 0) return false;
+  }
+  return false;
+}
+
+function getNextActorIdPostflop(state: FlopState, currentActorId: string): string | null {
+  const ids = state.players.map((p) => p.id);
+  let next = nextIdCircular(ids, currentActorId);
+
+  for (let i = 0; i < ids.length; i++) {
+    const p = state.players.find((x) => x.id === next)!;
+    const isParticipant = state.participants.includes(next);
+    if (isParticipant && p.status !== "folded" && p.status !== "allin") return next;
+    next = nextIdCircular(ids, next);
+  }
+  return null;
+}
+
+export function applyPostflopAction(state: FlopState, action: PostflopAction): FlopState {
+  const players = state.players.map((p) => ({ ...p }));
+  const committed = { ...state.committed };
+
+  const actor = players.find((p) => p.id === action.actorId);
+  if (!actor) throw new Error("actor not found");
+  if (actor.status === "folded") throw new Error("actor already folded");
+  if (actor.status === "allin") throw new Error("actor already all-in");
+
+  const currentMax = Math.max(...Object.values(committed));
+  const actorCommitted = committed[action.actorId] ?? 0;
+  const toCall = Math.max(0, currentMax - actorCommitted);
+
+  if (action.type === "fold") {
+    actor.status = "folded";
+    return { ...state, players, committed, lastActorId: action.actorId };
+  }
+
+  if (action.type === "check") {
+    if (toCall !== 0) throw new Error("cannot check when toCall > 0");
+    return { ...state, players, committed, lastActorId: action.actorId };
+  }
+
+  if (action.type === "call") {
+    const paid = Math.max(0, Math.min(actor.stack, toCall));
+    actor.stack -= paid;
+    committed[action.actorId] = actorCommitted + paid;
+    if (paid < toCall) actor.status = "allin";
+    return { ...state, players, committed, pot: state.pot + paid, lastActorId: action.actorId };
+  }
+
+  if (action.type === "allin") {
+    const paid = Math.max(0, actor.stack);
+    actor.stack = 0;
+    committed[action.actorId] = actorCommitted + paid;
+    actor.status = "allin";
+
+    const newMax = Math.max(...Object.values(committed));
+    const lastRaiseSize =
+      newMax > currentMax ? Math.max(0, newMax - currentMax) : state.lastRaiseSize;
+
+    // all-in can be aggressor if it increases max
+    const lastAggressorId = newMax > currentMax ? action.actorId : state.lastAggressorId;
+
+    return {
+      ...state,
+      players,
+      committed,
+      pot: state.pot + paid,
+      lastRaiseSize,
+      lastAggressorId,
+      lastActorId: action.actorId,
+    };
+  }
+
+  if (action.type === "betTo") {
+    if (currentMax !== 0) throw new Error("betTo only allowed when no bet yet (maxCommitted=0)");
+    const target = roundToChipUnit(action.amount, state.chipUnit);
+    if (!Number.isFinite(target) || target <= 0) throw new Error("invalid betTo amount");
+    if (actor.stack < target) throw new Error("insufficient stack for betTo (use allin)");
+
+    actor.stack -= target;
+    committed[action.actorId] = target;
+
+    return {
+      ...state,
+      players,
+      committed,
+      pot: state.pot + target,
+      lastRaiseSize: target,
+      lastAggressorId: action.actorId,
+      lastActorId: action.actorId,
+    };
+  }
+
+  // raiseTo
+  const target = roundToChipUnit(action.amount, state.chipUnit);
+  if (!Number.isFinite(target) || target <= currentMax) throw new Error("raiseTo must be > current max committed");
+
+  const raiseSize = target - currentMax;
+  if (state.lastRaiseSize > 0 && raiseSize < state.lastRaiseSize) {
+    throw new Error("raiseTo below minimum raise");
+  }
+
+  const due = target - actorCommitted;
+  if (actor.stack < due) throw new Error("insufficient stack for raiseTo (use allin)");
+
+  actor.stack -= due;
+  committed[action.actorId] = actorCommitted + due;
+
+  return {
+    ...state,
+    players,
+    committed,
+    pot: state.pot + due,
+    lastRaiseSize: raiseSize,
+    lastAggressorId: action.actorId,
+    lastActorId: action.actorId,
+  };
+}
+
+export function applyPostflopActionAndAdvance(state: FlopState, action: PostflopAction): FlopState {
+  if (state.actorId !== null && action.actorId !== state.actorId) {
+    throw new Error("action actorId does not match current actorId");
+  }
+
+  const after = applyPostflopAction(state, action);
+
+  if (isHandOverPostflop(after)) {
+    return { ...after, actorId: null };
+  }
+
+  // compute next actor first (so completion can use actorId if needed)
+  const next = getNextActorIdPostflop(after, action.actorId);
+  const withNext = { ...after, actorId: next };
+
+  if (isBettingRoundCompletePostflop(withNext)) {
+    return { ...withNext, actorId: null };
+  }
+
+  return withNext;
+}
+
+
+
+
