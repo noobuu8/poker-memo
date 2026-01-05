@@ -77,7 +77,56 @@ export function applyForcedBetsBBAnteSingle({
 }
 
 /* =========================
-   PREFLOP ENGINE
+   BET / RAISE OPTIONS
+========================= */
+
+export type RaiseMode = "OPEN" | "RERAISE";
+
+export function roundToChipUnit(amount: number, chipUnit: number): number {
+  if (!Number.isFinite(amount)) return 0;
+  if (!Number.isFinite(chipUnit) || chipUnit <= 0) return 0;
+  return Math.round(amount / chipUnit) * chipUnit;
+}
+
+export function normalizeRaiseMultipliers(input: number[]): number[] {
+  return input
+    .map((x) => Math.round(x * 10) / 10) // 0.1 step
+    .filter((x) => Number.isFinite(x) && x >= 1)
+    .slice(0, 5);
+}
+
+export function normalizeBetPercents(input: number[]): number[] {
+  return input
+    .map((x) => Math.round(x)) // 1% step
+    .filter((x) => Number.isFinite(x) && x >= 1)
+    .slice(0, 5);
+}
+
+export function buildRaiseOptions(params: {
+  mode: RaiseMode;        // OPEN or RERAISE (engine decides base outside)
+  base: number;           // OPEN: bb, RERAISE: current max bet (maxCommitted)
+  multipliers: number[];  // 5 user-configurable
+  chipUnit: number;
+}): { fixed: number[]; hasManual: true } {
+  const ms = normalizeRaiseMultipliers(params.multipliers);
+  const fixed = ms.map((m) => roundToChipUnit(params.base * m, params.chipUnit));
+  return { fixed, hasManual: true };
+}
+
+export function buildBetOptions(params: {
+  base: number;        // A: potAtStreetStart
+  percents: number[];  // 5 user-configurable
+  chipUnit: number;
+}): { fixed: number[]; hasManual: true } {
+  const ps = normalizeBetPercents(params.percents);
+  const fixed = ps.map((p) =>
+    roundToChipUnit((params.base * p) / 100, params.chipUnit)
+  );
+  return { fixed, hasManual: true };
+}
+
+/* =========================
+   PREFLOP ENGINE (A: ante not in committed)
 ========================= */
 
 export type PlayerStatus = "active" | "folded" | "allin";
@@ -92,6 +141,14 @@ export type PreflopState = {
   street: "preflop";
   sbId: string;
   bbId: string;
+  chipUnit: number;
+
+  // A: used for bet% base (fixed at street start)
+  potAtStreetStart: number;
+
+  // min-raise tracking
+  lastRaiseSize: number;
+
   players: PlayerState[];
   committed: Record<string, number>;
 };
@@ -102,6 +159,8 @@ export function initPreflopRound(input: {
   bbId: string;
   sb: number;
   bb: number;
+  ante?: number;      // A: affects potAtStreetStart only
+  chipUnit?: number;  // rounding unit
 }): PreflopState {
   const committed: Record<string, number> = {};
   for (const p of input.players) committed[p.id] = 0;
@@ -109,24 +168,34 @@ export function initPreflopRound(input: {
   committed[input.sbId] = input.sb;
   committed[input.bbId] = input.bb;
 
+  const ante = input.ante ?? 0;
+  const chipUnit = input.chipUnit ?? 1;
+
   return {
     street: "preflop",
     sbId: input.sbId,
     bbId: input.bbId,
+    chipUnit,
+    potAtStreetStart: input.sb + input.bb + ante,
+    lastRaiseSize: input.bb, // simple + stable: initial min-raise = BB
     players: input.players.map((p) => ({ ...p, status: "active" })),
     committed,
   };
 }
 
+function maxCommitted(state: PreflopState): number {
+  return Math.max(...Object.values(state.committed));
+}
+
 export function deriveToCallMap(state: PreflopState): Record<string, number> {
-  const maxCommitted = Math.max(...Object.values(state.committed));
+  const maxC = maxCommitted(state);
   const toCall: Record<string, number> = {};
   for (const p of state.players) {
     if (p.status === "folded") {
       toCall[p.id] = 0;
       continue;
     }
-    toCall[p.id] = Math.max(0, maxCommitted - (state.committed[p.id] ?? 0));
+    toCall[p.id] = Math.max(0, maxC - (state.committed[p.id] ?? 0));
   }
   return toCall;
 }
@@ -134,7 +203,9 @@ export function deriveToCallMap(state: PreflopState): Record<string, number> {
 export type Action =
   | { type: "fold"; actorId: string }
   | { type: "call"; actorId: string }
-  | { type: "check"; actorId: string };
+  | { type: "check"; actorId: string }
+  | { type: "raiseTo"; actorId: string; amount: number } // amount = target max committed
+  | { type: "allin"; actorId: string };
 
 export function applyAction(state: PreflopState, action: Action): PreflopState {
   const players = state.players.map((p) => ({ ...p }));
@@ -145,8 +216,9 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
   if (actor.status === "folded") throw new Error("actor already folded");
   if (actor.status === "allin") throw new Error("actor already all-in");
 
-  const toCallMap = deriveToCallMap({ ...state, players, committed });
-  const toCall = toCallMap[action.actorId] ?? 0;
+  const currentMax = Math.max(...Object.values(committed));
+  const actorCommitted = committed[action.actorId] ?? 0;
+  const toCall = Math.max(0, currentMax - actorCommitted);
 
   if (action.type === "fold") {
     actor.status = "folded";
@@ -158,68 +230,66 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     return { ...state, players, committed };
   }
 
-  const paid = Math.max(0, Math.min(actor.stack, toCall));
-  actor.stack -= paid;
-  committed[action.actorId] += paid;
+  if (action.type === "call") {
+    const due = toCall;
+    const paid = Math.max(0, Math.min(actor.stack, due));
+    actor.stack -= paid;
+    committed[action.actorId] = actorCommitted + paid;
+    if (paid < due) actor.status = "allin";
+    return { ...state, players, committed };
+  }
 
-  if (paid < toCall) actor.status = "allin";
+  if (action.type === "allin") {
+    const paid = Math.max(0, actor.stack);
+    actor.stack = 0;
+    committed[action.actorId] = actorCommitted + paid;
+    actor.status = "allin";
 
-  return { ...state, players, committed };
+    // If this all-in increases max, decide whether it updates lastRaiseSize:
+    // minimal rule: treat it as a raise and update lastRaiseSize by the increase.
+    const newMax = Math.max(...Object.values(committed));
+    if (newMax > currentMax) {
+      state = { ...state, lastRaiseSize: newMax - currentMax };
+    }
+    return { ...state, players, committed };
+  }
+
+  // raiseTo
+  const target = action.amount;
+
+  if (!Number.isFinite(target) || target <= currentMax) {
+    throw new Error("raiseTo amount must be > current max committed");
+  }
+
+  // enforce rounding to chipUnit (UI should already do this, but engine enforces safety)
+  const roundedTarget = roundToChipUnit(target, state.chipUnit);
+
+  const raiseSize = roundedTarget - currentMax;
+
+  // min-raise enforcement (simple, stable)
+  // If player cannot cover full raiseTo, they should use allin instead.
+  if (raiseSize < state.lastRaiseSize) {
+    throw new Error("raiseTo below minimum raise");
+  }
+
+  const due = roundedTarget - actorCommitted;
+  if (actor.stack < due) {
+    throw new Error("insufficient stack for raiseTo (use allin)");
+  }
+
+  actor.stack -= due;
+  committed[action.actorId] = actorCommitted + due;
+
+  // update lastRaiseSize
+  return { ...state, players, committed, lastRaiseSize: raiseSize };
 }
 
 export function isBettingRoundComplete(state: PreflopState): boolean {
   const toCall = deriveToCallMap(state);
   for (const p of state.players) {
     if (p.status === "folded") continue;
+    if (p.status === "allin") continue; // important: all-in is treated as satisfied
     if (toCall[p.id] !== 0) return false;
   }
   return true;
-}
-
-/* =========================
-   BET / RAISE OPTIONS
-========================= */
-
-export type RaiseMode = "OPEN" | "RERAISE";
-export type RoundingMode = "HALF_UP";
-
-export function roundToChipUnit(amount: number, chipUnit: number): number {
-  return Math.round(amount / chipUnit) * chipUnit;
-}
-
-export function normalizeRaiseMultipliers(input: number[]): number[] {
-  return input
-    .map((x) => Math.round(x * 10) / 10)
-    .filter((x) => x >= 1)
-    .slice(0, 5);
-}
-
-export function normalizeBetPercents(input: number[]): number[] {
-  return input
-    .map((x) => Math.round(x))
-    .filter((x) => x >= 1)
-    .slice(0, 5);
-}
-
-export function buildRaiseOptions(params: {
-  mode: RaiseMode;
-  base: number;
-  multipliers: number[];
-  chipUnit: number;
-}): { fixed: number[]; hasManual: true } {
-  const ms = normalizeRaiseMultipliers(params.multipliers);
-  const fixed = ms.map((m) => roundToChipUnit(params.base * m, params.chipUnit));
-  return { fixed, hasManual: true };
-}
-
-export function buildBetOptions(params: {
-  base: number;
-  percents: number[];
-  chipUnit: number;
-}): { fixed: number[]; hasManual: true } {
-  const ps = normalizeBetPercents(params.percents);
-  const fixed = ps.map((p) =>
-    roundToChipUnit((params.base * p) / 100, params.chipUnit)
-  );
-  return { fixed, hasManual: true };
 }
