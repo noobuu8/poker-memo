@@ -103,9 +103,9 @@ export function normalizeBetPercents(input: number[]): number[] {
 }
 
 export function buildRaiseOptions(params: {
-  mode: RaiseMode;        // OPEN or RERAISE (engine decides base outside)
-  base: number;           // OPEN: bb, RERAISE: current max bet (maxCommitted)
-  multipliers: number[];  // 5 user-configurable
+  mode: RaiseMode;
+  base: number;
+  multipliers: number[];
   chipUnit: number;
 }): { fixed: number[]; hasManual: true } {
   const ms = normalizeRaiseMultipliers(params.multipliers);
@@ -114,8 +114,8 @@ export function buildRaiseOptions(params: {
 }
 
 export function buildBetOptions(params: {
-  base: number;        // A: potAtStreetStart
-  percents: number[];  // 5 user-configurable
+  base: number;
+  percents: number[];
   chipUnit: number;
 }): { fixed: number[]; hasManual: true } {
   const ps = normalizeBetPercents(params.percents);
@@ -127,6 +127,7 @@ export function buildBetOptions(params: {
 
 /* =========================
    PREFLOP ENGINE (A: ante not in committed)
+   Table order: players[] is clockwise seat order
 ========================= */
 
 export type PlayerStatus = "active" | "folded" | "allin";
@@ -142,45 +143,32 @@ export type PreflopState = {
   btnId: string;
   sbId: string;
   bbId: string;
+
   chipUnit: number;
 
+  // bet% base
   potAtStreetStart: number;
+
+  // min-raise tracking
   lastRaiseSize: number;
+
+  // current actor (null when round complete)
+  actorId: string | null;
 
   players: PlayerState[];
   committed: Record<string, number>;
 };
 
-export function initPreflopRound(input: {
-  players: { id: string; stack: number }[];
-  btnId: string;
-  sbId: string;
-  bbId: string;
-  sb: number;
-  bb: number;
-  ante?: number;
-  chipUnit?: number;
-}): PreflopState {
-  const committed: Record<string, number> = {};
-  for (const p of input.players) committed[p.id] = 0;
+function nextIdCircular(ids: string[], fromId: string): string {
+  const idx = ids.indexOf(fromId);
+  if (idx === -1) throw new Error("id not in list");
+  return ids[(idx + 1) % ids.length];
+}
 
-  committed[input.sbId] = input.sb;
-  committed[input.bbId] = input.bb;
-
-  const ante = input.ante ?? 0;
-  const chipUnit = input.chipUnit ?? 1;
-
-  return {
-    street: "preflop",
-    btnId: input.btnId,
-    sbId: input.sbId,
-    bbId: input.bbId,
-    chipUnit,
-    potAtStreetStart: input.sb + input.bb + ante,
-    lastRaiseSize: input.bb,
-    players: input.players.map((p) => ({ ...p, status: "active" })),
-    committed,
-  };
+export function getFirstPreflopActorId(state: PreflopState): string {
+  const ids = state.players.map((p) => p.id);
+  // first actor preflop = seat after BB
+  return nextIdCircular(ids, state.bbId);
 }
 
 function maxCommitted(state: PreflopState): number {
@@ -206,6 +194,41 @@ export type Action =
   | { type: "check"; actorId: string }
   | { type: "raiseTo"; actorId: string; amount: number }
   | { type: "allin"; actorId: string };
+
+export function initPreflopRound(input: {
+  players: { id: string; stack: number }[];
+  btnId: string;
+  sbId: string;
+  bbId: string;
+  sb: number;
+  bb: number;
+  ante?: number;     // affects potAtStreetStart only
+  chipUnit?: number;
+}): PreflopState {
+  const committed: Record<string, number> = {};
+  for (const p of input.players) committed[p.id] = 0;
+
+  committed[input.sbId] = input.sb;
+  committed[input.bbId] = input.bb;
+
+  const ante = input.ante ?? 0;
+  const chipUnit = input.chipUnit ?? 1;
+
+  const base: PreflopState = {
+    street: "preflop",
+    btnId: input.btnId,
+    sbId: input.sbId,
+    bbId: input.bbId,
+    chipUnit,
+    potAtStreetStart: input.sb + input.bb + ante,
+    lastRaiseSize: input.bb, // initial min-raise = BB
+    actorId: null,
+    players: input.players.map((p) => ({ ...p, status: "active" })),
+    committed,
+  };
+
+  return { ...base, actorId: getFirstPreflopActorId(base) };
+}
 
 export function applyAction(state: PreflopState, action: Action): PreflopState {
   const players = state.players.map((p) => ({ ...p }));
@@ -285,33 +308,10 @@ export function isBettingRoundComplete(state: PreflopState): boolean {
   return true;
 }
 
-/* =========================
-   BUTTON / ACTOR FLOW
-========================= */
-
-export function advanceButton(input: {
-  players: { id: string }[];
-  btnId: string;
-}): string {
-  const ids = input.players.map((p) => p.id);
-  const idx = ids.indexOf(input.btnId);
-  if (idx === -1) throw new Error("btnId not in players");
-  return ids[(idx + 1) % ids.length];
-}
-
-function nextIdCircular(ids: string[], fromId: string): string {
-  const idx = ids.indexOf(fromId);
-  if (idx === -1) throw new Error("id not in list");
-  return ids[(idx + 1) % ids.length];
-}
-
-export function getFirstPreflopActorId(state: PreflopState): string {
-  const ids = state.players.map((p) => p.id);
-  // first actor preflop = seat after BB
-  return nextIdCircular(ids, state.bbId);
-}
-
-export function getNextActorId(state: PreflopState, currentActorId: string): string | null {
+export function getNextActorId(
+  state: PreflopState,
+  currentActorId: string
+): string | null {
   if (isBettingRoundComplete(state)) return null;
 
   const ids = state.players.map((p) => p.id);
@@ -325,4 +325,33 @@ export function getNextActorId(state: PreflopState, currentActorId: string): str
   }
 
   return null;
+}
+
+export function applyActionAndAdvance(state: PreflopState, action: Action): PreflopState {
+  if (state.actorId !== null && action.actorId !== state.actorId) {
+    throw new Error("action actorId does not match current actorId");
+  }
+
+  const after = applyAction(state, action);
+
+  if (isBettingRoundComplete(after)) {
+    return { ...after, actorId: null };
+  }
+
+  const next = getNextActorId(after, action.actorId);
+  return { ...after, actorId: next };
+}
+
+/* =========================
+   BUTTON / POSITION
+========================= */
+
+export function advanceButton(input: {
+  players: { id: string }[];
+  btnId: string;
+}): string {
+  const ids = input.players.map((p) => p.id);
+  const idx = ids.indexOf(input.btnId);
+  if (idx === -1) throw new Error("btnId not in players");
+  return ids[(idx + 1) % ids.length];
 }
