@@ -90,14 +90,14 @@ export function roundToChipUnit(amount: number, chipUnit: number): number {
 
 export function normalizeRaiseMultipliers(input: number[]): number[] {
   return input
-    .map((x) => Math.round(x * 10) / 10) // 0.1 step
+    .map((x) => Math.round(x * 10) / 10)
     .filter((x) => Number.isFinite(x) && x >= 1)
     .slice(0, 5);
 }
 
 export function normalizeBetPercents(input: number[]): number[] {
   return input
-    .map((x) => Math.round(x)) // 1% step
+    .map((x) => Math.round(x))
     .filter((x) => Number.isFinite(x) && x >= 1)
     .slice(0, 5);
 }
@@ -126,8 +126,7 @@ export function buildBetOptions(params: {
 }
 
 /* =========================
-   PREFLOP ENGINE (A: ante not in committed)
-   Table order: players[] is clockwise seat order
+   PREFLOP ENGINE
 ========================= */
 
 export type PlayerStatus = "active" | "folded" | "allin";
@@ -146,13 +145,12 @@ export type PreflopState = {
 
   chipUnit: number;
 
-  // bet% base
   potAtStreetStart: number;
-
-  // min-raise tracking
   lastRaiseSize: number;
 
-  // current actor (null when round complete)
+  // exact posted amounts (NO GUESSING)
+  posted: { sb: number; bb: number; ante: number };
+
   actorId: string | null;
 
   players: PlayerState[];
@@ -167,7 +165,6 @@ function nextIdCircular(ids: string[], fromId: string): string {
 
 export function getFirstPreflopActorId(state: PreflopState): string {
   const ids = state.players.map((p) => p.id);
-  // first actor preflop = seat after BB
   return nextIdCircular(ids, state.bbId);
 }
 
@@ -202,7 +199,7 @@ export function initPreflopRound(input: {
   bbId: string;
   sb: number;
   bb: number;
-  ante?: number;     // affects potAtStreetStart only
+  ante?: number;
   chipUnit?: number;
 }): PreflopState {
   const committed: Record<string, number> = {};
@@ -221,7 +218,8 @@ export function initPreflopRound(input: {
     bbId: input.bbId,
     chipUnit,
     potAtStreetStart: input.sb + input.bb + ante,
-    lastRaiseSize: input.bb, // initial min-raise = BB
+    lastRaiseSize: input.bb,
+    posted: { sb: input.sb, bb: input.bb, ante },
     actorId: null,
     players: input.players.map((p) => ({ ...p, status: "active" })),
     committed,
@@ -274,7 +272,6 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     return { ...state, players, committed };
   }
 
-  // raiseTo
   const target = action.amount;
   if (!Number.isFinite(target) || target <= currentMax) {
     throw new Error("raiseTo amount must be > current max committed");
@@ -317,7 +314,6 @@ export function getNextActorId(
   const ids = state.players.map((p) => p.id);
   let next = nextIdCircular(ids, currentActorId);
 
-  // skip folded/allin players
   for (let i = 0; i < ids.length; i++) {
     const p = state.players.find((x) => x.id === next)!;
     if (p.status !== "folded" && p.status !== "allin") return next;
@@ -370,24 +366,19 @@ export function startNextHand(input: {
   const nextBtnId = advanceButton({ players: input.players, btnId: input.btnId });
   const ids = input.players.map((p) => p.id);
 
-  const sbId = ((): string => {
-    // SB is seat after BTN
+  const sbId = (() => {
     const idx = ids.indexOf(nextBtnId);
     if (idx === -1) throw new Error("btnId not in players");
     return ids[(idx + 1) % ids.length];
   })();
 
-  const bbId = ((): string => {
+  const bbId = (() => {
     const idx = ids.indexOf(sbId);
     return ids[(idx + 1) % ids.length];
   })();
 
-  // clone players + init status
   const players = input.players.map((p) => ({ ...p, status: "active" as const }));
 
-  // apply forced bets with BB-ante-single spec:
-  // - SB pays sb
-  // - BB pays bb + ante
   for (const p of players) {
     let due = 0;
     if (p.id === sbId) due = input.sb;
@@ -400,7 +391,6 @@ export function startNextHand(input: {
     }
   }
 
-  // committed: only SB/BB (ante not tracked in committed)
   const committed: Record<string, number> = {};
   for (const p of players) committed[p.id] = 0;
   committed[sbId] = input.sb;
@@ -414,10 +404,111 @@ export function startNextHand(input: {
     chipUnit,
     potAtStreetStart: input.sb + input.bb + ante,
     lastRaiseSize: input.bb,
+    posted: { sb: input.sb, bb: input.bb, ante },
     actorId: null,
     players,
     committed,
   };
 
   return { ...base, actorId: getFirstPreflopActorId(base) };
+}
+
+/* =========================
+   HAND STATE MACHINE (minimal)
+========================= */
+
+export type FlopSelectState = {
+  street: "flop_select";
+  btnId: string;
+  sbId: string;
+  bbId: string;
+  chipUnit: number;
+  pot: number;
+  players: PlayerState[];
+};
+
+export type FlopState = {
+  street: "flop";
+  btnId: string;
+  sbId: string;
+  bbId: string;
+  chipUnit: number;
+
+  potAtStreetStart: number;
+  pot: number;
+  board: [string, string, string];
+
+  lastRaiseSize: number;
+  actorId: string | null;
+
+  players: PlayerState[];
+  committed: Record<string, number>;
+};
+
+function sumCommitted(map: Record<string, number>): number {
+  return Object.values(map).reduce((a, b) => a + b, 0);
+}
+
+function computeTotalPotFromPreflop(state: PreflopState): number {
+  const sumC = sumCommitted(state.committed);
+  const posted = state.posted.sb + state.posted.bb; // ante not in committed
+  const extra = Math.max(0, sumC - posted);
+  return state.potAtStreetStart + extra;
+}
+
+export function preflopToFlopSelect(state: PreflopState): FlopSelectState {
+  if (!isBettingRoundComplete(state)) {
+    throw new Error("cannot advance: preflop not complete");
+  }
+  const pot = computeTotalPotFromPreflop(state);
+
+  return {
+    street: "flop_select",
+    btnId: state.btnId,
+    sbId: state.sbId,
+    bbId: state.bbId,
+    chipUnit: state.chipUnit,
+    pot,
+    players: state.players.map((p) => ({ ...p })),
+  };
+}
+
+function firstPostflopActorId(players: PlayerState[], sbId: string): string | null {
+  const ids = players.map((p) => p.id);
+  let cur = sbId;
+
+  for (let i = 0; i < ids.length; i++) {
+    const p = players.find((x) => x.id === cur);
+    if (!p) throw new Error("sbId not in players");
+    if (p.status !== "folded" && p.status !== "allin") return cur;
+    cur = nextIdCircular(ids, cur);
+  }
+  return null;
+}
+
+export function selectFlopCards(
+  state: FlopSelectState,
+  board: [string, string, string]
+): FlopState {
+  if (state.street !== "flop_select") throw new Error("invalid state");
+
+  const committed: Record<string, number> = {};
+  for (const p of state.players) committed[p.id] = 0;
+
+  const actorId = firstPostflopActorId(state.players, state.sbId);
+
+  return {
+    street: "flop",
+    btnId: state.btnId,
+    sbId: state.sbId,
+    bbId: state.bbId,
+    chipUnit: state.chipUnit,
+    potAtStreetStart: state.pot,
+    pot: state.pot,
+    board,
+    lastRaiseSize: 0,
+    actorId,
+    players: state.players.map((p) => ({ ...p })),
+    committed,
+  };
 }
