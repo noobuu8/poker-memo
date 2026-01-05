@@ -89,3 +89,102 @@ export function applyForcedBetsBBAnteSingle({
 
   return { players: updated, payments, potDelta };
 }
+
+export type PlayerStatus = "active" | "folded" | "allin";
+
+export type PlayerState = {
+  id: string;
+  stack: number;
+  status?: PlayerStatus;
+};
+
+export type PreflopState = {
+  street: "preflop";
+  sbId: string;
+  bbId: string;
+  players: PlayerState[];
+  committed: Record<string, number>;
+};
+
+export function initPreflopRound(input: {
+  players: { id: string; stack: number }[];
+  sbId: string;
+  bbId: string;
+  sb: number;
+  bb: number;
+}): PreflopState {
+  const committed: Record<string, number> = {};
+  for (const p of input.players) committed[p.id] = 0;
+
+  committed[input.sbId] = input.sb;
+  committed[input.bbId] = input.bb;
+
+  return {
+    street: "preflop",
+    sbId: input.sbId,
+    bbId: input.bbId,
+    players: input.players.map((p) => ({ ...p, status: "active" })),
+    committed,
+  };
+}
+
+export function deriveToCallMap(state: PreflopState): Record<string, number> {
+  const maxCommitted = Math.max(...Object.values(state.committed));
+  const toCall: Record<string, number> = {};
+  for (const p of state.players) {
+    if (p.status === "folded") {
+      toCall[p.id] = 0;
+      continue;
+    }
+    toCall[p.id] = Math.max(0, maxCommitted - (state.committed[p.id] ?? 0));
+  }
+  return toCall;
+}
+
+export type Action =
+  | { type: "fold"; actorId: string }
+  | { type: "call"; actorId: string }
+  | { type: "check"; actorId: string };
+
+export function applyAction(state: PreflopState, action: Action): PreflopState {
+  const players = state.players.map((p) => ({ ...p }));
+  const committed = { ...state.committed };
+
+  const actor = players.find((p) => p.id === action.actorId);
+  if (!actor) throw new Error("actor not found");
+  if (actor.status === "folded") throw new Error("actor already folded");
+  if (actor.status === "allin") throw new Error("actor already all-in");
+
+  const toCallMap = deriveToCallMap({ ...state, players, committed });
+  const toCall = toCallMap[action.actorId] ?? 0;
+
+  if (action.type === "fold") {
+    actor.status = "folded";
+    return { ...state, players, committed };
+  }
+
+  if (action.type === "check") {
+    if (toCall !== 0) throw new Error("cannot check when toCall > 0");
+    return { ...state, players, committed };
+  }
+
+  // call
+  const due = toCall;
+  const paid = Math.max(0, Math.min(actor.stack, due));
+  actor.stack -= paid;
+  committed[action.actorId] = (committed[action.actorId] ?? 0) + paid;
+
+  if (paid < due) actor.status = "allin";
+
+  return { ...state, players, committed };
+}
+
+export function isBettingRoundComplete(state: PreflopState): boolean {
+  const toCall = deriveToCallMap(state);
+  // completion for non-folded players only (all-in counts as satisfied)
+  for (const p of state.players) {
+    if (p.status === "folded") continue;
+    if (toCall[p.id] !== 0) return false;
+  }
+  return true;
+}
