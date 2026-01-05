@@ -1,15 +1,13 @@
-﻿export type BBAnteSingleInput = {
+﻿/* =========================
+   BB ANTE (SINGLE) BASICS
+========================= */
+
+export type BBAnteSingleInput = {
   sb: number;
   bb: number;
-  ante: number; // single ante amount, paid only once by BB
+  ante: number;
 };
 
-/**
- * Your app spec:
- * - Ante is paid only once (not per player)
- * - Paid by BB only
- * POT total = SB + BB + Ante
- */
 export function calculateInitialPotBBAnteSingle({
   sb,
   bb,
@@ -18,11 +16,6 @@ export function calculateInitialPotBBAnteSingle({
   return sb + bb + ante;
 }
 
-/**
- * Returns amounts to subtract from stacks (planned payments).
- * - SB pays SB
- * - BB pays BB + Ante (single)
- */
 export function calculateForcedBetsBBAnteSingle({
   sb,
   bb,
@@ -46,11 +39,6 @@ export type ApplyForcedBetsInput = BBAnteSingleInput & {
   bbId: string;
 };
 
-/**
- * Applies forced bets to stacks using your BB-ante-single spec.
- * - If a player can't cover the required amount, they pay only what they have (all-in style).
- * Returns updated players, per-player actual payments, and potDelta (= sum of actual payments).
- */
 export function applyForcedBetsBBAnteSingle({
   players,
   sbId,
@@ -80,15 +68,17 @@ export function applyForcedBetsBBAnteSingle({
     };
   });
 
-  // ensure ids not in list don't explode (optional safety)
   for (const p of players) {
     if (payments[p.id] === undefined) payments[p.id] = 0;
   }
 
   const potDelta = Object.values(payments).reduce((a, b) => a + b, 0);
-
   return { players: updated, payments, potDelta };
 }
+
+/* =========================
+   PREFLOP ENGINE
+========================= */
 
 export type PlayerStatus = "active" | "folded" | "allin";
 
@@ -168,23 +158,68 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     return { ...state, players, committed };
   }
 
-  // call
-  const due = toCall;
-  const paid = Math.max(0, Math.min(actor.stack, due));
+  const paid = Math.max(0, Math.min(actor.stack, toCall));
   actor.stack -= paid;
-  committed[action.actorId] = (committed[action.actorId] ?? 0) + paid;
+  committed[action.actorId] += paid;
 
-  if (paid < due) actor.status = "allin";
+  if (paid < toCall) actor.status = "allin";
 
   return { ...state, players, committed };
 }
 
 export function isBettingRoundComplete(state: PreflopState): boolean {
   const toCall = deriveToCallMap(state);
-  // completion for non-folded players only (all-in counts as satisfied)
   for (const p of state.players) {
     if (p.status === "folded") continue;
     if (toCall[p.id] !== 0) return false;
   }
   return true;
+}
+
+/* =========================
+   BET / RAISE OPTIONS
+========================= */
+
+export type RaiseMode = "OPEN" | "RERAISE";
+export type RoundingMode = "HALF_UP";
+
+export function roundToChipUnit(amount: number, chipUnit: number): number {
+  return Math.round(amount / chipUnit) * chipUnit;
+}
+
+export function normalizeRaiseMultipliers(input: number[]): number[] {
+  return input
+    .map((x) => Math.round(x * 10) / 10)
+    .filter((x) => x >= 1)
+    .slice(0, 5);
+}
+
+export function normalizeBetPercents(input: number[]): number[] {
+  return input
+    .map((x) => Math.round(x))
+    .filter((x) => x >= 1)
+    .slice(0, 5);
+}
+
+export function buildRaiseOptions(params: {
+  mode: RaiseMode;
+  base: number;
+  multipliers: number[];
+  chipUnit: number;
+}): { fixed: number[]; hasManual: true } {
+  const ms = normalizeRaiseMultipliers(params.multipliers);
+  const fixed = ms.map((m) => roundToChipUnit(params.base * m, params.chipUnit));
+  return { fixed, hasManual: true };
+}
+
+export function buildBetOptions(params: {
+  base: number;
+  percents: number[];
+  chipUnit: number;
+}): { fixed: number[]; hasManual: true } {
+  const ps = normalizeBetPercents(params.percents);
+  const fixed = ps.map((p) =>
+    roundToChipUnit((params.base * p) / 100, params.chipUnit)
+  );
+  return { fixed, hasManual: true };
 }
