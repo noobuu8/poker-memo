@@ -33,10 +33,6 @@ export default function Home() {
   const [history, setHistory] = useState<HandState[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  const pushHistory = (currentState: HandState) => {
-    setHistory((prev) => [...prev, currentState]);
-  };
-
   const startNewHand = () => {
     const initial = initPreflopRound({
       players: [
@@ -60,8 +56,9 @@ export default function Home() {
   const applyAction = (action: HandAction) => {
     if (!state) return;
     try {
-      pushHistory(state);
       const next = applyHandAction(state, action);
+      // Only push to history if action succeeded
+      setHistory((prev) => [...prev, state]);
       setState(next);
       setError(null);
     } catch (err) {
@@ -94,6 +91,133 @@ export default function Home() {
       return toCallMap[actorId] ?? 0;
     }
     return 0;
+  };
+
+  const getCurrentPot = (): number => {
+    if (!state) return 0;
+    if (state.street === "preflop") return (state as PreflopState).potAtStreetStart;
+    if (state.street === "flop" || state.street === "turn" || state.street === "river") {
+      return (state as FlopState | TurnState | RiverState).pot;
+    }
+    if (state.street === "flop_select" || state.street === "turn_select" || state.street === "river_select") {
+      return state.pot;
+    }
+    return 0;
+  };
+
+  const getLastRaiseSize = (): number => {
+    if (!state) return 0;
+    if (state.street === "preflop") return (state as PreflopState).lastRaiseSize;
+    if (state.street === "flop" || state.street === "turn" || state.street === "river") {
+      return (state as FlopState | TurnState | RiverState).lastRaiseSize;
+    }
+    return 0;
+  };
+
+  const getBoard = (): string[] => {
+    if (!state) return [];
+    if (state.street === "flop" || state.street === "flop_select") {
+      return [...(state as FlopState).board];
+    }
+    if (state.street === "turn" || state.street === "turn_select") {
+      return [...(state as TurnState).board];
+    }
+    if (state.street === "river" || state.street === "river_select") {
+      return [...(state as RiverState).board];
+    }
+    return [];
+  };
+
+  const renderBoard = () => {
+    const board = getBoard();
+    if (board.length === 0) return null;
+
+    return (
+      <div className="mb-4 p-4 bg-green-50 border border-green-300 rounded">
+        <h3 className="font-semibold mb-2">Board</h3>
+        <div className="flex gap-2">
+          {board.map((card, i) => (
+            <div key={i} className="px-3 py-2 bg-white border border-gray-300 rounded font-mono">
+              {card}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderParticipants = () => {
+    if (!state) return null;
+    if (state.street === "preflop") {
+      const s = state as PreflopState;
+      return (
+        <div className="mb-4 p-4 bg-blue-50 border border-blue-300 rounded">
+          <h3 className="font-semibold mb-2">Players</h3>
+          <div className="grid grid-cols-3 gap-4">
+            {s.players.map((p) => (
+              <div key={p.id} className="p-2 bg-white border rounded">
+                <div className="font-semibold">{p.id}</div>
+                <div className="text-sm">Stack: {p.stack}</div>
+                <div className="text-sm">Committed: {s.committed[p.id] ?? 0}</div>
+                <div className="text-sm">Status: {p.status}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    if (state.street === "flop" || state.street === "turn" || state.street === "river") {
+      const s = state as FlopState | TurnState | RiverState;
+      return (
+        <div className="mb-4 p-4 bg-blue-50 border border-blue-300 rounded">
+          <h3 className="font-semibold mb-2">Players</h3>
+          <div className="grid grid-cols-3 gap-4">
+            {s.players.map((p) => (
+              <div key={p.id} className="p-2 bg-white border rounded">
+                <div className="font-semibold">{p.id}</div>
+                <div className="text-sm">Stack: {p.stack}</div>
+                <div className="text-sm">Committed: {s.committed[p.id] ?? 0}</div>
+                <div className="text-sm">Status: {p.status}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    // For select states, show only participants (no board here)
+    if (state.street === "flop_select" || state.street === "turn_select" || state.street === "river_select") {
+      return (
+        <div className="mb-4 p-4 bg-blue-50 border border-blue-300 rounded">
+          <h3 className="font-semibold mb-2">Players</h3>
+          <div className="grid grid-cols-3 gap-4">
+            {state.players.map((p) => (
+              <div key={p.id} className="p-2 bg-white border rounded">
+                <div className="font-semibold">{p.id}</div>
+                <div className="text-sm">Stack: {p.stack}</div>
+                <div className="text-sm">Status: {p.status}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    return null;
+  };
+
+  const renderStatusLine = () => {
+    if (!state) return null;
+    const actorId = getCurrentActorId();
+    const pot = getCurrentPot();
+    const lastRaiseSize = getLastRaiseSize();
+    const toCall = actorId ? getToCall(actorId) : 0;
+
+    return (
+      <div className="mb-4 p-3 bg-gray-100 border border-gray-300 rounded font-mono text-sm">
+        Street: <strong>{state.street}</strong> | Actor: <strong>{actorId ?? "none"}</strong> |
+        ToCall: <strong>{toCall}</strong> | Pot: <strong>{pot}</strong> |
+        LastRaiseSize: <strong>{lastRaiseSize}</strong>
+      </div>
+    );
   };
 
   const renderActions = () => {
@@ -155,9 +279,7 @@ export default function Home() {
     if (state.street === "preflop") {
       return (
         <div className="flex flex-col gap-2">
-          <h3 className="font-semibold">
-            Preflop Actions (Actor: {actorId}, To Call: {toCall})
-          </h3>
+          <h3 className="font-semibold">Preflop Actions</h3>
           <div className="flex gap-2 flex-wrap">
             <button
               onClick={() =>
@@ -209,7 +331,7 @@ export default function Home() {
       return (
         <div className="flex flex-col gap-2">
           <h3 className="font-semibold">
-            {state.street.charAt(0).toUpperCase() + state.street.slice(1)} Actions (Actor: {actorId}, To Call: {toCall})
+            {state.street.charAt(0).toUpperCase() + state.street.slice(1)} Actions
           </h3>
           <div className="flex gap-2 flex-wrap">
             <button
@@ -302,6 +424,10 @@ export default function Home() {
 
         {state && (
           <div className="space-y-6">
+            {renderStatusLine()}
+            {renderBoard()}
+            {renderParticipants()}
+
             <div className="border-t pt-6">
               {renderActions()}
             </div>
