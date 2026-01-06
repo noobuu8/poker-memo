@@ -1,64 +1,256 @@
-import Image from "next/image";
+"use client";
+
+import { useState } from "react";
+import { initPreflopRound } from "@/src/engine/rules";
+import { applyHandAction, type HandState, type HandAction } from "@/src/engine/hand";
 
 export default function Home() {
+  const [state, setState] = useState<HandState | null>(null);
+  const [history, setHistory] = useState<HandState[]>([]);
+
+  const pushHistory = (currentState: HandState) => {
+    setHistory((prev) => [...prev, currentState]);
+  };
+
+  const startNewHand = () => {
+    const initial = initPreflopRound({
+      players: [
+        { id: "SB", stack: 5000 },
+        { id: "BB", stack: 5000 },
+        { id: "UTG", stack: 5000 },
+      ],
+      btnId: "SB",
+      sbId: "SB",
+      bbId: "BB",
+      sb: 100,
+      bb: 200,
+      ante: 200,
+      chipUnit: 100,
+    });
+    setState(initial);
+    setHistory([]);
+  };
+
+  const applyAction = (action: HandAction) => {
+    if (!state) return;
+    pushHistory(state);
+    const next = applyHandAction(state, action);
+    setState(next);
+  };
+
+  const undo = () => {
+    if (history.length === 0) return;
+    const prev = history[history.length - 1];
+    setState(prev);
+    setHistory(history.slice(0, -1));
+  };
+
+  const getCurrentActorId = (): string | null => {
+    if (!state) return null;
+    if (state.street === "hand_over") return null;
+    return state.actorId;
+  };
+
+  const renderActions = () => {
+    if (!state) return null;
+
+    const actorId = getCurrentActorId();
+    if (!actorId) {
+      // No actor, check for select states
+      if (state.street === "flop_select") {
+        return (
+          <div className="flex flex-col gap-2">
+            <h3 className="font-semibold">Select Flop Cards</h3>
+            <button
+              onClick={() =>
+                applyAction({ kind: "select_flop", board: ["As", "Kd", "2c"] })
+              }
+              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+            >
+              Select As Kd 2c
+            </button>
+          </div>
+        );
+      }
+      if (state.street === "turn_select") {
+        return (
+          <div className="flex flex-col gap-2">
+            <h3 className="font-semibold">Select Turn Card</h3>
+            <button
+              onClick={() => applyAction({ kind: "select_turn", card: "7h" })}
+              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+            >
+              Select 7h
+            </button>
+          </div>
+        );
+      }
+      if (state.street === "river_select") {
+        return (
+          <div className="flex flex-col gap-2">
+            <h3 className="font-semibold">Select River Card</h3>
+            <button
+              onClick={() => applyAction({ kind: "select_river", card: "Qc" })}
+              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+            >
+              Select Qc
+            </button>
+          </div>
+        );
+      }
+      if (state.street === "hand_over") {
+        return <p className="text-gray-600">Hand is over</p>;
+      }
+      return null;
+    }
+
+    // Preflop actions
+    if (state.street === "preflop") {
+      return (
+        <div className="flex flex-col gap-2">
+          <h3 className="font-semibold">Preflop Actions (Actor: {actorId})</h3>
+          <div className="flex gap-2 flex-wrap">
+            <button
+              onClick={() =>
+                applyAction({ kind: "preflop", type: "fold", actorId })
+              }
+              className="px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700"
+            >
+              Fold
+            </button>
+            <button
+              onClick={() =>
+                applyAction({ kind: "preflop", type: "call", actorId })
+              }
+              className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
+            >
+              Call
+            </button>
+            <button
+              onClick={() =>
+                applyAction({ kind: "preflop", type: "check", actorId })
+              }
+              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+            >
+              Check
+            </button>
+            <button
+              onClick={() =>
+                applyAction({
+                  kind: "preflop",
+                  type: "raiseTo",
+                  actorId,
+                  amount: 400,
+                })
+              }
+              className="px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700"
+            >
+              Raise to 400
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    // Postflop actions (flop/turn/river)
+    if (state.street === "flop" || state.street === "turn" || state.street === "river") {
+      return (
+        <div className="flex flex-col gap-2">
+          <h3 className="font-semibold">
+            {state.street.charAt(0).toUpperCase() + state.street.slice(1)} Actions (Actor: {actorId})
+          </h3>
+          <div className="flex gap-2 flex-wrap">
+            <button
+              onClick={() =>
+                applyAction({ kind: "postflop", type: "fold", actorId })
+              }
+              className="px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700"
+            >
+              Fold
+            </button>
+            <button
+              onClick={() =>
+                applyAction({ kind: "postflop", type: "check", actorId })
+              }
+              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+            >
+              Check
+            </button>
+            <button
+              onClick={() =>
+                applyAction({
+                  kind: "postflop",
+                  type: "betTo",
+                  actorId,
+                  amount: 500,
+                })
+              }
+              className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
+            >
+              Bet 500
+            </button>
+            <button
+              onClick={() =>
+                applyAction({
+                  kind: "postflop",
+                  type: "raiseTo",
+                  actorId,
+                  amount: 1000,
+                })
+              }
+              className="px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700"
+            >
+              Raise to 1000
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
   return (
-    <div className="flex min-h-screen items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex min-h-screen w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
+    <div className="min-h-screen bg-gray-100 p-8">
+      <main className="max-w-4xl mx-auto bg-white rounded-lg shadow-lg p-6">
+        <h1 className="text-3xl font-bold mb-6 text-gray-800">Poker Engine Demo</h1>
+
+        <div className="flex gap-4 mb-6">
+          <button
+            onClick={startNewHand}
+            className="px-6 py-3 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-semibold"
           >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
+            Start New Hand
+          </button>
+          <button
+            onClick={undo}
+            disabled={history.length === 0}
+            className="px-6 py-3 bg-gray-600 text-white rounded-lg hover:bg-gray-700 font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            Documentation
-          </a>
+            Undo ({history.length})
+          </button>
         </div>
+
+        {state && (
+          <div className="space-y-6">
+            <div className="border-t pt-6">
+              {renderActions()}
+            </div>
+
+            <div className="border-t pt-6">
+              <h2 className="text-xl font-semibold mb-3 text-gray-700">
+                Current State (JSON)
+              </h2>
+              <pre className="bg-gray-50 p-4 rounded overflow-auto text-xs max-h-96">
+                {JSON.stringify(state, null, 2)}
+              </pre>
+            </div>
+          </div>
+        )}
+
+        {!state && (
+          <p className="text-gray-600">Click "Start New Hand" to begin</p>
+        )}
       </main>
     </div>
   );
