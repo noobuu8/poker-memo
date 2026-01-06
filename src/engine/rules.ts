@@ -874,15 +874,10 @@ function isBettingRoundCompletePostflop(state: PostflopState): boolean {
   }
 
   // Bet exists: complete when action returns to last aggressor
-  if (state.lastAggressorId && state.actorId === state.lastAggressorId) return true;
-
-  const toCall = deriveToCallMapPostflop(state);
-  for (const id of state.participants) {
-    const p = state.players.find((x) => x.id === id)!;
-    if (p.status === "folded") continue;
-    if (p.status === "allin") continue;
-    if ((toCall[id] ?? 0) !== 0) return false;
+  if (state.lastAggressorId && state.actorId === state.lastAggressorId) {
+    return true;
   }
+
   return false;
 }
 
