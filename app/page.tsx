@@ -1,12 +1,37 @@
 "use client";
 
 import { useState } from "react";
-import { initPreflopRound } from "@/src/engine/rules";
+import {
+  initPreflopRound,
+  deriveToCallMap,
+  type PreflopState,
+  type FlopState,
+  type TurnState,
+  type RiverState,
+} from "@/src/engine/rules";
 import { applyHandAction, type HandState, type HandAction } from "@/src/engine/hand";
+
+// Helper to get toCall for postflop states
+function deriveToCallMapPostflop(state: FlopState | TurnState | RiverState): Record<string, number> {
+  const maxC = Math.max(...state.participants.map((id) => state.committed[id] ?? 0));
+  const toCall: Record<string, number> = {};
+  for (const id of state.participants) {
+    const p = state.players.find((x) => x.id === id);
+    if (!p) continue;
+    if (p.status === "folded" || p.status === "allin") {
+      toCall[id] = 0;
+      continue;
+    }
+    const committed = state.committed[id] ?? 0;
+    toCall[id] = Math.max(0, maxC - committed);
+  }
+  return toCall;
+}
 
 export default function Home() {
   const [state, setState] = useState<HandState | null>(null);
   const [history, setHistory] = useState<HandState[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
   const pushHistory = (currentState: HandState) => {
     setHistory((prev) => [...prev, currentState]);
@@ -29,13 +54,19 @@ export default function Home() {
     });
     setState(initial);
     setHistory([]);
+    setError(null);
   };
 
   const applyAction = (action: HandAction) => {
     if (!state) return;
-    pushHistory(state);
-    const next = applyHandAction(state, action);
-    setState(next);
+    try {
+      pushHistory(state);
+      const next = applyHandAction(state, action);
+      setState(next);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const undo = () => {
@@ -43,12 +74,26 @@ export default function Home() {
     const prev = history[history.length - 1];
     setState(prev);
     setHistory(history.slice(0, -1));
+    setError(null);
   };
 
   const getCurrentActorId = (): string | null => {
     if (!state) return null;
     if (state.street === "hand_over") return null;
     return state.actorId;
+  };
+
+  const getToCall = (actorId: string): number => {
+    if (!state) return 0;
+    if (state.street === "preflop") {
+      const toCallMap = deriveToCallMap(state as PreflopState);
+      return toCallMap[actorId] ?? 0;
+    }
+    if (state.street === "flop" || state.street === "turn" || state.street === "river") {
+      const toCallMap = deriveToCallMapPostflop(state as FlopState | TurnState | RiverState);
+      return toCallMap[actorId] ?? 0;
+    }
+    return 0;
   };
 
   const renderActions = () => {
@@ -104,11 +149,15 @@ export default function Home() {
       return null;
     }
 
+    const toCall = getToCall(actorId);
+
     // Preflop actions
     if (state.street === "preflop") {
       return (
         <div className="flex flex-col gap-2">
-          <h3 className="font-semibold">Preflop Actions (Actor: {actorId})</h3>
+          <h3 className="font-semibold">
+            Preflop Actions (Actor: {actorId}, To Call: {toCall})
+          </h3>
           <div className="flex gap-2 flex-wrap">
             <button
               onClick={() =>
@@ -118,19 +167,22 @@ export default function Home() {
             >
               Fold
             </button>
-            <button
-              onClick={() =>
-                applyAction({ kind: "preflop", type: "call", actorId })
-              }
-              className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
-            >
-              Call
-            </button>
+            {toCall > 0 && (
+              <button
+                onClick={() =>
+                  applyAction({ kind: "preflop", type: "call", actorId })
+                }
+                className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
+              >
+                Call {toCall}
+              </button>
+            )}
             <button
               onClick={() =>
                 applyAction({ kind: "preflop", type: "check", actorId })
               }
-              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+              disabled={toCall > 0}
+              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Check
             </button>
@@ -157,7 +209,7 @@ export default function Home() {
       return (
         <div className="flex flex-col gap-2">
           <h3 className="font-semibold">
-            {state.street.charAt(0).toUpperCase() + state.street.slice(1)} Actions (Actor: {actorId})
+            {state.street.charAt(0).toUpperCase() + state.street.slice(1)} Actions (Actor: {actorId}, To Call: {toCall})
           </h3>
           <div className="flex gap-2 flex-wrap">
             <button
@@ -168,11 +220,22 @@ export default function Home() {
             >
               Fold
             </button>
+            {toCall > 0 && (
+              <button
+                onClick={() =>
+                  applyAction({ kind: "postflop", type: "call", actorId })
+                }
+                className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
+              >
+                Call {toCall}
+              </button>
+            )}
             <button
               onClick={() =>
                 applyAction({ kind: "postflop", type: "check", actorId })
               }
-              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+              disabled={toCall > 0}
+              className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Check
             </button>
@@ -230,6 +293,12 @@ export default function Home() {
             Undo ({history.length})
           </button>
         </div>
+
+        {error && (
+          <div className="mb-6 p-4 bg-red-100 border border-red-400 text-red-700 rounded">
+            <strong>Error:</strong> {error}
+          </div>
+        )}
 
         {state && (
           <div className="space-y-6">
