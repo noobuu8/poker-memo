@@ -137,6 +137,16 @@ export type PlayerState = {
   status?: PlayerStatus;
 };
 
+export type HandOverReason =
+  | "only_one_player_left"
+  | "street_complete_not_implemented_yet";
+
+export type HandOverState = {
+  street: "hand_over";
+  reason: HandOverReason;
+  lastStreet: "preflop" | "flop" | "turn" | "river";
+};
+
 export type PreflopState = {
   street: "preflop";
   btnId: string;
@@ -160,6 +170,10 @@ export type PreflopState = {
   players: PlayerState[];
   committed: Record<string, number>;
 };
+
+export function countActionablePlayers(players: PlayerState[]): number {
+  return players.filter(p => p.status === "active" && p.stack > 0).length;
+}
 
 export function nextIdCircular(ids: string[], fromId: string): string {
   const idx = ids.indexOf(fromId);
@@ -227,14 +241,31 @@ export function initPreflopRound(input: {
   ante?: number;
   chipUnit?: number;
 }): PreflopState {
+  const ante = input.ante ?? 0;
+  const chipUnit = input.chipUnit ?? 1;
+
+  // Apply forced bets to stacks
+  const players: PlayerState[] = input.players.map((p) => {
+    let due = 0;
+    if (p.id === input.sbId) due = input.sb;
+    else if (p.id === input.bbId) due = input.bb + ante;
+
+    const paid = Math.max(0, Math.min(p.stack, due));
+    const newStack = p.stack - paid;
+    const status: PlayerStatus = paid < due || newStack === 0 ? "allin" : "active";
+
+    return {
+      id: p.id,
+      stack: newStack,
+      status,
+    };
+  });
+
   const committed: Record<string, number> = {};
-  for (const p of input.players) committed[p.id] = 0;
+  for (const p of players) committed[p.id] = 0;
 
   committed[input.sbId] = input.sb;
   committed[input.bbId] = input.bb;
-
-  const ante = input.ante ?? 0;
-  const chipUnit = input.chipUnit ?? 1;
 
   const base: PreflopState = {
     street: "preflop",
@@ -248,11 +279,11 @@ export function initPreflopRound(input: {
     actorId: null,
 
     // lap tracking（重要）
-    lastAggressorId: input.bbId,  // “レイズなし” の完了判定を成立させる土台
+    lastAggressorId: input.bbId,  // "レイズなし" の完了判定を成立させる土台
     lastActorId: input.bbId,      // 最初のアクターの直前＝基本BB
-    lastToActId: input.bbId,      // “レイズなし” の最後の人＝BB
+    lastToActId: input.bbId,      // "レイズなし" の最後の人＝BB
 
-    players: input.players.map((p) => ({ ...p, status: "active" })),
+    players,
     committed,
   };
 
@@ -308,9 +339,9 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     const paid = Math.max(0, Math.min(actor.stack, toCall));
     actor.stack -= paid;
     committed[action.actorId] = actorCommitted + paid;
-    if (paid < toCall) actor.status = "allin";
+    if (paid < toCall || actor.stack === 0) actor.status = "allin";
 
-    // call/allin で lastToActId が “死んだ席” を指してたら詰める
+    // call/allin で lastToActId が "死んだ席" を指してたら詰める
     let lastToActId = state.lastToActId;
     if (lastToActId === action.actorId && actor.status === "allin") {
       const tmp = { ...state, players, committed } as PreflopState;
@@ -368,6 +399,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
 
   actor.stack -= due;
   committed[action.actorId] = actorCommitted + due;
+  if (actor.stack === 0) actor.status = "allin";
 
   // レイズが入ったら：lastAggressor=自分 / lastToAct=自分の1つ前（有効席）
   const tmp = { ...state, players, committed } as PreflopState;
@@ -476,7 +508,7 @@ export function startNextHand(input: {
     return ids[(idx + 1) % ids.length];
   })();
 
-  const players = input.players.map((p) => ({ ...p, status: "active" as const }));
+  const players = input.players.map((p) => ({ id: p.id, stack: p.stack, status: "active" as PlayerStatus }));
 
   // Apply forced bets to stacks (BB pays BB + ante; ante is single)
   for (const p of players) {
@@ -506,11 +538,17 @@ export function startNextHand(input: {
     lastRaiseSize: input.bb,
     posted: { sb: input.sb, bb: input.bb, ante },
     actorId: null,
+    lastAggressorId: bbId,
+    lastActorId: bbId,
+    lastToActId: bbId,
     players,
     committed,
   };
 
-  return { ...base, actorId: getFirstPreflopActorId(base) };
+  const first = getFirstPreflopActorId(base);
+  const lastActorId = prevActiveIdCircular(base, first) ?? bbId;
+
+  return { ...base, actorId: first, lastActorId };
 }
 
 /* =========================
@@ -604,12 +642,11 @@ export function selectFlopCards(state: FlopSelectState, board: [string, string, 
     .filter((p) => p.status !== "folded")
     .map((p) => p.id);
 
-  // lastToActId for "no bet" case: player just before first actor in seat order
-  const ids = state.players.map((p) => p.id);
-  const lastToActId = actorId
+  // lastToActId for "no bet" case: player just before first actor (among participants only)
+  const lastToActId = actorId && participants.length > 0
     ? (() => {
-        const idx = ids.indexOf(actorId);
-        return ids[(idx - 1 + ids.length) % ids.length];
+        const idx = participants.indexOf(actorId);
+        return participants[(idx - 1 + participants.length) % participants.length];
       })()
     : null;
 
@@ -730,11 +767,10 @@ export function selectTurnCard(state: TurnSelectState, card: string): TurnState 
 
   const actorId = firstPostflopActorId(state.players, state.sbId);
 
-  const ids = state.players.map((p) => p.id);
-  const lastToActId = actorId
+  const lastToActId = actorId && state.participants.length > 0
     ? (() => {
-        const idx = ids.indexOf(actorId);
-        return ids[(idx - 1 + ids.length) % ids.length];
+        const idx = state.participants.indexOf(actorId);
+        return state.participants[(idx - 1 + state.participants.length) % state.participants.length];
       })()
     : null;
 
@@ -784,11 +820,10 @@ export function selectRiverCard(state: RiverSelectState, card: string): RiverSta
 
   const actorId = firstPostflopActorId(state.players, state.sbId);
 
-  const ids = state.players.map((p) => p.id);
-  const lastToActId = actorId
+  const lastToActId = actorId && state.participants.length > 0
     ? (() => {
-        const idx = ids.indexOf(actorId);
-        return ids[(idx - 1 + ids.length) % ids.length];
+        const idx = state.participants.indexOf(actorId);
+        return state.participants[(idx - 1 + state.participants.length) % state.participants.length];
       })()
     : null;
 
@@ -864,11 +899,8 @@ function isBettingRoundCompletePostflop(state: PostflopState): boolean {
 
   // No bet yet: one-lap completion
   if (maxC === 0) {
-    // Heads-up shortcut: SB checks -> BB acts; BB checks ends
-    if (state.participants.length === 2) {
-      return state.lastActorId === state.bbId;
-    }
-    // Multiway: use lastToActId (set at street start)
+    // Use lastToActId (set at street start) for both HU and multiway
+    // lastToActId is now computed from participants only, so it handles fold correctly
     const lastToAct = state.lastToActId;
     return !!lastToAct && state.lastActorId === lastToAct;
   }
@@ -922,7 +954,7 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
     const paid = Math.max(0, Math.min(actor.stack, toCall));
     actor.stack -= paid;
     committed[action.actorId] = actorCommitted + paid;
-    if (paid < toCall) actor.status = "allin";
+    if (paid < toCall || actor.stack === 0) actor.status = "allin";
     return {
       ...state,
       players,
@@ -964,6 +996,7 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
 
     actor.stack -= target;
     committed[action.actorId] = target;
+    if (actor.stack === 0) actor.status = "allin";
 
     return {
       ...state,
@@ -990,6 +1023,7 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
 
   actor.stack -= due;
   committed[action.actorId] = actorCommitted + due;
+  if (actor.stack === 0) actor.status = "allin";
 
   return {
     ...state,
