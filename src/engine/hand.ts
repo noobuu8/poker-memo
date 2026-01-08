@@ -15,6 +15,9 @@
   selectTurnCard,
   turnToRiverSelect,
   selectRiverCard,
+
+  // utility
+  countActionablePlayers,
 } from "./rules";
 
 import type {
@@ -25,19 +28,10 @@ import type {
   TurnState,
   RiverSelectState,
   RiverState,
+  HandOverState,
   Action as PreflopAction,
   PostflopAction,
 } from "./rules";
-
-export type HandOverReason =
-  | "only_one_player_left"
-  | "street_complete_not_implemented_yet";
-
-export type HandOverState = {
-  street: "hand_over";
-  reason: HandOverReason;
-  lastStreet: "preflop" | "flop" | "turn" | "river";
-};
 
 export type HandState =
   | PreflopState
@@ -49,7 +43,7 @@ export type HandState =
   | RiverState
   | HandOverState;
 
-// UIから投げるアクション
+// Actions dispatched from UI
 export type HandAction =
   | ({ kind: "preflop" } & PreflopAction)
   | { kind: "select_flop"; board: [string, string, string] }
@@ -65,17 +59,48 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     const { kind, ...preflopAction } = action;
     const after = applyActionAndAdvance(state, preflopAction);
 
-    // preflopが完了したら自動で flop_select に進める
-    if (isBettingRoundComplete(after)) {
+    // Check alive and actionable players after each action
+    const alive = after.players.filter(p => p.status !== "folded");
+    const actionable = countActionablePlayers(after.players);
+
+    // Hand over if only one or fewer players remain
+    if (alive.length <= 1) {
+      return { street: "hand_over", reason: "only_one_player_left", lastStreet: "preflop" };
+    }
+
+    // If all players are all-in, skip betting and advance to flop select
+    if (actionable === 0) {
       return preflopToFlopSelect(after);
     }
+
+    // If actorId is null, betting round is complete (same pattern as postflop)
+    if (after.actorId === null) {
+      return preflopToFlopSelect(after);
+    }
+
     return after;
   }
 
   // -------- flop_select --------
   if (state.street === "flop_select") {
     if (action.kind !== "select_flop") throw new Error("expected select_flop");
-    return selectFlopCards(state, action.board);
+    const flopState = selectFlopCards(state, action.board);
+
+    // Check actionable players
+    const actionable = countActionablePlayers(flopState.players);
+
+    // If only 1 player can act, hand is over
+    if (actionable === 1) {
+      return { street: "hand_over", reason: "only_one_player_left", lastStreet: "flop" };
+    }
+
+    // If 0 players can act, skip betting and go to next street
+    if (actionable === 0) {
+      const withNullActor = { ...flopState, actorId: null };
+      return flopToTurnSelect(withNullActor);
+    }
+
+    return flopState;
   }
 
   // -------- flop (postflop betting) --------
@@ -85,9 +110,9 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     const { kind, ...postflopAction } = action;
     const after = applyPostflopActionAndAdvance(state, postflopAction);
 
-    // actorId null は「このストリート完了」
+    // If actorId is null, betting round is complete
     if (after.actorId === null) {
-      // 1人だけ残った（foldで終了）ケースは HandOver に
+      // Hand over if only one player remains (fold ending)
       const alive = after.participants.filter((id) => {
         const p = after.players.find((x) => x.id === id);
         return p && p.status !== "folded";
@@ -96,7 +121,7 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
         return { street: "hand_over", reason: "only_one_player_left", lastStreet: "flop" };
       }
 
-      // flop完了 -> turn_select に自動遷移
+      // Flop complete -> auto-advance to turn_select
       return flopToTurnSelect(after);
     }
 
@@ -106,7 +131,23 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
   // -------- turn_select --------
   if (state.street === "turn_select") {
     if (action.kind !== "select_turn") throw new Error("expected select_turn");
-    return selectTurnCard(state, action.card);
+    const turnState = selectTurnCard(state, action.card);
+
+    // Check actionable players
+    const actionable = countActionablePlayers(turnState.players);
+
+    // If only 1 player can act, hand is over
+    if (actionable === 1) {
+      return { street: "hand_over", reason: "only_one_player_left", lastStreet: "turn" };
+    }
+
+    // If 0 players can act, skip betting and go to next street
+    if (actionable === 0) {
+      const withNullActor = { ...turnState, actorId: null };
+      return turnToRiverSelect(withNullActor);
+    }
+
+    return turnState;
   }
 
   // -------- turn (postflop betting) --------
@@ -116,9 +157,9 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     const { kind, ...postflopAction } = action;
     const after = applyPostflopActionAndAdvance(state, postflopAction);
 
-    // actorId null は「このストリート完了」
+    // If actorId is null, betting round is complete
     if (after.actorId === null) {
-      // 1人だけ残った（foldで終了）ケースは HandOver に
+      // Hand over if only one player remains (fold ending)
       const alive = after.participants.filter((id) => {
         const p = after.players.find((x) => x.id === id);
         return p && p.status !== "folded";
@@ -127,7 +168,7 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
         return { street: "hand_over", reason: "only_one_player_left", lastStreet: "turn" };
       }
 
-      // turn完了 -> river_select に自動遷移
+      // Turn complete -> auto-advance to river_select
       return turnToRiverSelect(after);
     }
 
@@ -137,7 +178,26 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
   // -------- river_select --------
   if (state.street === "river_select") {
     if (action.kind !== "select_river") throw new Error("expected select_river");
-    return selectRiverCard(state, action.card);
+    const riverState = selectRiverCard(state, action.card);
+
+    // Check actionable players
+    const actionable = countActionablePlayers(riverState.players);
+
+    // If only 1 player can act, hand is over
+    if (actionable === 1) {
+      return { street: "hand_over", reason: "only_one_player_left", lastStreet: "river" };
+    }
+
+    // If 0 players can act, river betting is skipped and hand is over
+    if (actionable === 0) {
+      return {
+        street: "hand_over",
+        reason: "street_complete_not_implemented_yet",
+        lastStreet: "river",
+      };
+    }
+
+    return riverState;
   }
 
   // -------- river (postflop betting) --------
@@ -147,9 +207,9 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     const { kind, ...postflopAction } = action;
     const after = applyPostflopActionAndAdvance(state, postflopAction);
 
-    // actorId null は「このストリート完了」
+    // If actorId is null, betting round is complete
     if (after.actorId === null) {
-      // 1人だけ残った（foldで終了）ケースは HandOver に
+      // Hand over if only one player remains (fold ending)
       const alive = after.participants.filter((id) => {
         const p = after.players.find((x) => x.id === id);
         return p && p.status !== "folded";
@@ -158,7 +218,7 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
         return { street: "hand_over", reason: "only_one_player_left", lastStreet: "river" };
       }
 
-      // river完了 -> hand_over（ショーダウンは未実装）
+      // River complete -> hand_over (showdown not yet implemented)
       return {
         street: "hand_over",
         reason: "street_complete_not_implemented_yet",

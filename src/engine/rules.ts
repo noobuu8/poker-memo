@@ -126,6 +126,59 @@ export function buildBetOptions(params: {
 }
 
 /* =========================
+   BETTING ROUND COMPLETION
+========================= */
+
+/*
+ * PREFLOP & POSTFLOP BETTING ROUND COMPLETION RULES
+ *
+ * A betting round is complete when ALL of the following conditions are met:
+ *
+ * 1. All actionable players (status !== "folded" && !== "allin") have toCall === 0
+ * 2. lastActorId === lastToActId
+ *
+ * KEY CONCEPTS:
+ *
+ * - lastActorId: The player who just acted
+ * - lastToActId: The target player who needs to act before the round can complete
+ * - actionable players: Players with status !== "folded" && !== "allin"
+ *
+ * WHEN lastToActId IS UPDATED:
+ *
+ * 1. Street initialization (preflop/flop/turn/river start):
+ *    → Set to the player BEFORE the first actor (among actionable players)
+ *
+ * 2. When a raise/bet occurs (including raising all-ins):
+ *    → Set to the player BEFORE the raiser/bettor (among actionable players)
+ *
+ * 3. When lastToActId becomes non-actionable (fold/allin):
+ *    → Update to the previous actionable player in circular order
+ *
+ * EXAMPLE (4-way preflop: BTN/SB/BB/UTG):
+ *
+ * Initial state:
+ *   - actorId: UTG, lastToActId: BB (player before UTG among actionable)
+ *
+ * UTG raises:
+ *   - actorId: BTN, lastToActId: BB (player before UTG among actionable)
+ *   - lastAggressorId: UTG
+ *
+ * BTN folds:
+ *   - actorId: SB, lastToActId: BB (unchanged)
+ *
+ * SB calls:
+ *   - actorId: BB, lastToActId: BB (unchanged)
+ *   - lastActorId: SB
+ *
+ * BB folds:
+ *   - lastActorId: BB, lastToActId: BB
+ *   - Condition met: lastActorId === lastToActId → round complete
+ *
+ * This ensures action returns to the position before the last aggressor
+ * before the round completes, handling folds and all-ins correctly.
+ */
+
+/* =========================
    PREFLOP ENGINE
 ========================= */
 
@@ -278,20 +331,31 @@ export function initPreflopRound(input: {
     posted: { sb: input.sb, bb: input.bb, ante },
     actorId: null,
 
-    // lap tracking（重要）
-    lastAggressorId: input.bbId,  // "レイズなし" の完了判定を成立させる土台
-    lastActorId: input.bbId,      // 最初のアクターの直前＝基本BB
-    lastToActId: input.bbId,      // "レイズなし" の最後の人＝BB
+    // Betting round completion tracking
+    lastAggressorId: input.bbId,
+    lastActorId: input.bbId,
+    lastToActId: input.bbId,  // Will be updated below
 
     players,
     committed,
   };
 
   const first = getFirstPreflopActorId(base);
-  // lastActorId は「最初に喋る人の1つ前の有効席（fold/allin除外）」にしておく
   const lastActorId = prevActiveIdCircular(base, first) ?? base.bbId;
 
-  return { ...base, actorId: first, lastActorId };
+  // Set lastToActId to the player before first actor (among actionable players only)
+  const actionableIds = base.players
+    .filter((p) => p.status !== "folded" && p.status !== "allin")
+    .map((p) => p.id);
+  const lastToActId = actionableIds.length > 0
+    ? (() => {
+        const idx = actionableIds.indexOf(first);
+        if (idx === -1) return base.bbId; // fallback
+        return actionableIds[(idx - 1 + actionableIds.length) % actionableIds.length];
+      })()
+    : base.bbId;
+
+  return { ...base, actorId: first, lastActorId, lastToActId };
 }
 
 export function applyAction(state: PreflopState, action: Action): PreflopState {
@@ -320,7 +384,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
   if (action.type === "fold") {
     actor.status = "folded";
 
-    // fold で lastToActId が “死んだ席” を指してたら、直前の有効席へ詰める
+    // If lastToActId points to the folded player, update to previous active player
     let lastToActId = state.lastToActId;
     if (lastToActId === action.actorId) {
       const tmp = { ...state, players, committed } as PreflopState;
@@ -341,7 +405,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     committed[action.actorId] = actorCommitted + paid;
     if (paid < toCall || actor.stack === 0) actor.status = "allin";
 
-    // call/allin で lastToActId が "死んだ席" を指してたら詰める
+    // If caller goes all-in and lastToActId pointed to them, update to previous active player
     let lastToActId = state.lastToActId;
     if (lastToActId === action.actorId && actor.status === "allin") {
       const tmp = { ...state, players, committed } as PreflopState;
@@ -359,10 +423,20 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
 
     const newMax = Math.max(...Object.values(committed));
 
-    // “上がったなら” これは実質レイズ（アグレッサー更新＋lastToAct更新）
+    // If all-in raises the bet, treat as effective raise (update aggressor + lastToActId)
     if (newMax > currentMax) {
       const tmp = { ...state, players, committed } as PreflopState;
-      const lastToActId = prevActiveIdCircular(tmp, action.actorId);
+      // Set lastToActId to player before all-in among actionable players
+      const actionableIds = tmp.players
+        .filter((p) => p.status !== "folded" && p.status !== "allin")
+        .map((p) => p.id);
+      const lastToActId = actionableIds.length > 0
+        ? (() => {
+            const idx = actionableIds.indexOf(action.actorId);
+            if (idx === -1) return prevActiveIdCircular(tmp, action.actorId); // fallback
+            return actionableIds[(idx - 1 + actionableIds.length) % actionableIds.length];
+          })()
+        : prevActiveIdCircular(tmp, action.actorId);
       return baseUpdate({
         lastRaiseSize: newMax - currentMax,
         lastAggressorId: action.actorId,
@@ -370,7 +444,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
       });
     }
 
-    // 上がってない allin は単なるコール相当
+    // Non-raising all-in is equivalent to call
     let lastToActId = state.lastToActId;
     if (lastToActId === action.actorId) {
       const tmp = { ...state, players, committed } as PreflopState;
@@ -401,9 +475,19 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
   committed[action.actorId] = actorCommitted + due;
   if (actor.stack === 0) actor.status = "allin";
 
-  // レイズが入ったら：lastAggressor=自分 / lastToAct=自分の1つ前（有効席）
+  // On raise: update lastAggressor and set lastToActId to player before raiser
   const tmp = { ...state, players, committed } as PreflopState;
-  const lastToActId = prevActiveIdCircular(tmp, action.actorId);
+  // Set lastToActId to player before raiser among actionable players
+  const actionableIds = tmp.players
+    .filter((p) => p.status !== "folded" && p.status !== "allin")
+    .map((p) => p.id);
+  const lastToActId = actionableIds.length > 0
+    ? (() => {
+        const idx = actionableIds.indexOf(action.actorId);
+        if (idx === -1) return prevActiveIdCircular(tmp, action.actorId); // fallback
+        return actionableIds[(idx - 1 + actionableIds.length) % actionableIds.length];
+      })()
+    : prevActiveIdCircular(tmp, action.actorId);
 
   return baseUpdate({
     lastRaiseSize: raiseSize,
@@ -415,31 +499,37 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
 /**
  * IMPORTANT:
  * - completion is NOT just "everyone toCall=0".
- * - no-raise case: must wait until BB (lastToActId) takes an action.
- * - raise case: complete when action would return to lastAggressorId.
+ * - must wait until lastToActId has acted (lastActorId === lastToActId).
+ * - lastToActId is updated when raise/allin occurs to point to the raiser's previous actionable player.
  *
  * This function assumes state.actorId is already set to "next actor".
  */
 export function isBettingRoundComplete(state: PreflopState): boolean {
+  // Already complete if actorId is null
+  if (state.actorId === null) return true;
+
   const toCall = deriveToCallMap(state);
 
-  // まず「支払い面」が揃っているか（fold/allin除外）
+  // Check if all actionable players have matched the current bet
   for (const p of state.players) {
     if (p.status === "folded") continue;
     if (p.status === "allin") continue;
     if ((toCall[p.id] ?? 0) !== 0) return false;
   }
 
-  // ここが “絶対要件”：BB（または lastToAct）も自分の番を終えた後に完了にする
+  // If last actor folded/went all-in, betting round is complete
+  const lastActor = state.players.find(p => p.id === state.lastActorId);
+  if (lastActor && (lastActor.status === "folded" || lastActor.status === "allin")) {
+    return true;
+  }
+
+  // Unified completion condition: lastActorId === lastToActId
   const lastToAct = state.lastToActId;
   if (!lastToAct) return false;
-
   return state.lastActorId === lastToAct;
 }
 
 export function getNextActorId(state: PreflopState, currentActorId: string): string | null {
-  if (isBettingRoundComplete(state)) return null;
-
   const ids = state.players.map((p) => p.id);
   let next = nextIdCircular(ids, currentActorId);
 
@@ -458,7 +548,7 @@ export function applyActionAndAdvance(state: PreflopState, action: Action): Pref
 
   const after = applyAction(state, action);
 
-  // next を先に決める（postflopと同じ流儀）
+  // Determine next actor first (same pattern as postflop)
   const next = getNextActorId(after, action.actorId);
   const withNext: PreflopState = { ...after, actorId: next };
 
@@ -642,11 +732,14 @@ export function selectFlopCards(state: FlopSelectState, board: [string, string, 
     .filter((p) => p.status !== "folded")
     .map((p) => p.id);
 
-  // lastToActId for "no bet" case: player just before first actor (among participants only)
-  const lastToActId = actorId && participants.length > 0
+  // lastToActId for "no bet" case: player just before first actor (among actionable players only)
+  const actionableIds = state.players
+    .filter((p) => p.status !== "folded" && p.status !== "allin")
+    .map((p) => p.id);
+  const lastToActId = actorId && actionableIds.length > 0
     ? (() => {
-        const idx = participants.indexOf(actorId);
-        return participants[(idx - 1 + participants.length) % participants.length];
+        const idx = actionableIds.indexOf(actorId);
+        return actionableIds[(idx - 1 + actionableIds.length) % actionableIds.length];
       })()
     : null;
 
@@ -767,10 +860,14 @@ export function selectTurnCard(state: TurnSelectState, card: string): TurnState 
 
   const actorId = firstPostflopActorId(state.players, state.sbId);
 
-  const lastToActId = actorId && state.participants.length > 0
+  // lastToActId for "no bet" case: player just before first actor (among actionable players only)
+  const actionableIds = state.players
+    .filter((p) => p.status !== "folded" && p.status !== "allin")
+    .map((p) => p.id);
+  const lastToActId = actorId && actionableIds.length > 0
     ? (() => {
-        const idx = state.participants.indexOf(actorId);
-        return state.participants[(idx - 1 + state.participants.length) % state.participants.length];
+        const idx = actionableIds.indexOf(actorId);
+        return actionableIds[(idx - 1 + actionableIds.length) % actionableIds.length];
       })()
     : null;
 
@@ -820,10 +917,14 @@ export function selectRiverCard(state: RiverSelectState, card: string): RiverSta
 
   const actorId = firstPostflopActorId(state.players, state.sbId);
 
-  const lastToActId = actorId && state.participants.length > 0
+  // lastToActId for "no bet" case: player just before first actor (among actionable players only)
+  const actionableIds = state.players
+    .filter((p) => p.status !== "folded" && p.status !== "allin")
+    .map((p) => p.id);
+  const lastToActId = actorId && actionableIds.length > 0
     ? (() => {
-        const idx = state.participants.indexOf(actorId);
-        return state.participants[(idx - 1 + state.participants.length) % state.participants.length];
+        const idx = actionableIds.indexOf(actorId);
+        return actionableIds[(idx - 1 + actionableIds.length) % actionableIds.length];
       })()
     : null;
 
@@ -900,9 +1001,8 @@ function isBettingRoundCompletePostflop(state: PostflopState): boolean {
   // No bet yet: one-lap completion
   if (maxC === 0) {
     // Use lastToActId (set at street start) for both HU and multiway
-    // lastToActId is now computed from participants only, so it handles fold correctly
-    const lastToAct = state.lastToActId;
-    return !!lastToAct && state.lastActorId === lastToAct;
+    // lastToActId is now computed from actionable players only, so it handles fold/allin correctly
+    return !!state.lastToActId && state.lastActorId === state.lastToActId;
   }
 
   // Bet exists: complete when action returns to last aggressor
