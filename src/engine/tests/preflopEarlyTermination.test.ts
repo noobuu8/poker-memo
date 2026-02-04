@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { applyHandAction } from "../hand";
-import { initPreflopRound } from "../rules";
+import { applyHandAction, type HandState } from "../hand";
+import { initPreflopRound, type ShowdownState } from "../rules";
 
 describe("Preflop Early Termination", () => {
   it("should end immediately when only one player remains after folds", () => {
@@ -118,9 +118,10 @@ describe("Preflop Early Termination", () => {
       actorId: "BB",
     });
 
-    // All players all-in, should transition to flop_select
-    expect(after3.street).toBe("flop_select");
-    expect((after3 as any).actorId).toBeUndefined();
+    // All players all-in, should transition to showdown
+    expect(after3.street).toBe("showdown");
+    const showdownState = after3 as ShowdownState;
+    expect(showdownState.lastStreet).toBe("preflop");
   });
 
   it("should allow BB to act when not all players are all-in yet", () => {
@@ -164,7 +165,7 @@ describe("Preflop Early Termination", () => {
       actorId: "BB",
     });
 
-    // Now all players are all-in, should transition to flop_select
-    expect(after3.street).toBe("flop_select");
+    // Now all players are all-in, should transition to showdown
+    expect(after3.street).toBe("showdown");
   });
 });

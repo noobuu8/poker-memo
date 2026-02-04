@@ -7,6 +7,7 @@ import { BoardDisplay } from "@/src/components/BoardDisplay";
 import { PlayersDisplay } from "@/src/components/PlayersDisplay";
 import { StatusLine } from "@/src/components/StatusLine";
 import { ActionButtons } from "@/src/components/ActionButtons";
+import { ShowdownDisplay } from "@/src/components/ShowdownDisplay";
 import { usePokerHand } from "@/src/hooks/usePokerHand";
 
 export default function Home() {
@@ -35,23 +36,18 @@ export default function Home() {
   };
 
   const applyAction = (action: HandAction) => {
-    // Use functional setState to avoid stale closure issues
-    setState((prevState) => {
-      if (!prevState) return prevState;
+    if (!state) return;
 
-      try {
-        const next = applyHandAction(prevState, action);
+    try {
+      const next = applyHandAction(state, action);
 
-        // Push prevState to history (not the current closure state)
-        setHistory((prevHistory) => [...prevHistory, prevState]);
-        setError(null);
-
-        return next;
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-        return prevState;
-      }
-    });
+      // Update both state and history together to avoid double-update in StrictMode
+      setHistory((prevHistory) => [...prevHistory, state]);
+      setState(next);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const undo = () => {
@@ -105,28 +101,34 @@ export default function Home() {
 
         {state && (
           <div className="space-y-6">
-            <StatusLine
-              street={state.street}
-              actorId={currentActorId}
-              actorToCall={currentActorId ? getToCall(currentActorId) : 0}
-              pot={currentPot}
-              lastRaiseSize={lastRaiseSize}
-            />
-            <BoardDisplay board={board} />
-            <PlayersDisplay players={playersVM} />
+            {state.street === "showdown" ? (
+              <ShowdownDisplay state={state} />
+            ) : (
+              <>
+                <StatusLine
+                  street={state.street}
+                  actorId={currentActorId}
+                  actorToCall={currentActorId ? getToCall(currentActorId) : 0}
+                  pot={currentPot}
+                  lastRaiseSize={lastRaiseSize}
+                />
+                <BoardDisplay board={board} />
+                <PlayersDisplay players={playersVM} />
 
-            <div className="border-t pt-6">
-              <ActionButtons
-                street={state.street}
-                actorId={currentActorId}
-                toCall={currentActorId ? getToCall(currentActorId) : 0}
-                minRaiseTo={currentActorId ? getMinRaiseTo(currentActorId) : 0}
-                minBetTo={minBetToPostflop}
-                actorStack={currentActorId ? getActorStack(currentActorId) : 0}
-                actorCommitted={getActorCommitted(currentActorId)}
-                onAction={applyAction}
-              />
-            </div>
+                <div className="border-t pt-6">
+                  <ActionButtons
+                    street={state.street}
+                    actorId={currentActorId}
+                    toCall={currentActorId ? getToCall(currentActorId) : 0}
+                    minRaiseTo={currentActorId ? getMinRaiseTo(currentActorId) : 0}
+                    minBetTo={minBetToPostflop}
+                    actorStack={currentActorId ? getActorStack(currentActorId) : 0}
+                    actorCommitted={getActorCommitted(currentActorId)}
+                    onAction={applyAction}
+                  />
+                </div>
+              </>
+            )}
           </div>
         )}
 

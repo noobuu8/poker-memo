@@ -16,9 +16,14 @@
   turnToRiverSelect,
   selectRiverCard,
 
+  // showdown
+  toShowdown,
+
   // utility
   countActionablePlayers,
 } from "./rules";
+
+import { shouldEnterShowdown } from "./showdown";
 
 import type {
   PreflopState,
@@ -29,6 +34,7 @@ import type {
   RiverSelectState,
   RiverState,
   HandOverState,
+  ShowdownState,
   Action as PreflopAction,
   PostflopAction,
 } from "./rules";
@@ -41,7 +47,8 @@ export type HandState =
   | TurnState
   | RiverSelectState
   | RiverState
-  | HandOverState;
+  | HandOverState
+  | ShowdownState;
 
 // Actions dispatched from UI
 export type HandAction =
@@ -63,18 +70,24 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     const alive = after.players.filter(p => p.status !== "folded");
     const actionable = countActionablePlayers(after.players);
 
-    // Hand over if only one or fewer players remain
+    // Hand over if only one or fewer players remain (highest priority)
     if (alive.length <= 1) {
       return { street: "hand_over", reason: "only_one_player_left", lastStreet: "preflop" };
     }
 
-    // If all players are all-in, skip betting and advance to flop select
+    // If all players are all-in, check for showdown
     if (actionable === 0) {
+      if (shouldEnterShowdown(after)) {
+        return toShowdown(after);
+      }
       return preflopToFlopSelect(after);
     }
 
-    // If actorId is null, betting round is complete (same pattern as postflop)
+    // If actorId is null, betting round is complete
     if (after.actorId === null) {
+      if (shouldEnterShowdown(after)) {
+        return toShowdown(after);
+      }
       return preflopToFlopSelect(after);
     }
 
@@ -86,17 +99,23 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     if (action.kind !== "select_flop") throw new Error("expected select_flop");
     const flopState = selectFlopCards(state, action.board);
 
-    // Check actionable players
-    const actionable = countActionablePlayers(flopState.players);
-
-    // If only 1 player can act, hand is over
-    if (actionable === 1) {
+    // Check alive (non-folded) players
+    const alive = flopState.players.filter(p => p.status !== "folded");
+    if (alive.length <= 1) {
       return { street: "hand_over", reason: "only_one_player_left", lastStreet: "flop" };
     }
 
-    // If 0 players can act, skip betting and go to next street
-    if (actionable === 0) {
+    // Check actionable players
+    const actionable = countActionablePlayers(flopState.players);
+
+    // If 0 or 1 players can act and all others are allin, skip betting
+    // (betting is meaningless when only one player can act against all-in opponents)
+    const aliveAllin = alive.filter(p => p.status === "allin");
+    if (actionable <= 1 && aliveAllin.length === alive.length - actionable) {
       const withNullActor = { ...flopState, actorId: null };
+      if (shouldEnterShowdown(withNullActor)) {
+        return toShowdown(withNullActor);
+      }
       return flopToTurnSelect(withNullActor);
     }
 
@@ -112,13 +131,18 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
 
     // If actorId is null, betting round is complete
     if (after.actorId === null) {
-      // Hand over if only one player remains (fold ending)
+      // Hand over if only one player remains (fold ending) - highest priority
       const alive = after.participants.filter((id) => {
         const p = after.players.find((x) => x.id === id);
         return p && p.status !== "folded";
       });
       if (alive.length <= 1) {
         return { street: "hand_over", reason: "only_one_player_left", lastStreet: "flop" };
+      }
+
+      // Check for showdown before advancing to next street
+      if (shouldEnterShowdown(after)) {
+        return toShowdown(after);
       }
 
       // Flop complete -> auto-advance to turn_select
@@ -133,17 +157,23 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     if (action.kind !== "select_turn") throw new Error("expected select_turn");
     const turnState = selectTurnCard(state, action.card);
 
-    // Check actionable players
-    const actionable = countActionablePlayers(turnState.players);
-
-    // If only 1 player can act, hand is over
-    if (actionable === 1) {
+    // Check alive (non-folded) players
+    const alive = turnState.players.filter(p => p.status !== "folded");
+    if (alive.length <= 1) {
       return { street: "hand_over", reason: "only_one_player_left", lastStreet: "turn" };
     }
 
-    // If 0 players can act, skip betting and go to next street
-    if (actionable === 0) {
+    // Check actionable players
+    const actionable = countActionablePlayers(turnState.players);
+
+    // If 0 or 1 players can act and all others are allin, skip betting
+    // (betting is meaningless when only one player can act against all-in opponents)
+    const aliveAllin = alive.filter(p => p.status === "allin");
+    if (actionable <= 1 && aliveAllin.length === alive.length - actionable) {
       const withNullActor = { ...turnState, actorId: null };
+      if (shouldEnterShowdown(withNullActor)) {
+        return toShowdown(withNullActor);
+      }
       return turnToRiverSelect(withNullActor);
     }
 
@@ -159,13 +189,18 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
 
     // If actorId is null, betting round is complete
     if (after.actorId === null) {
-      // Hand over if only one player remains (fold ending)
+      // Hand over if only one player remains (fold ending) - highest priority
       const alive = after.participants.filter((id) => {
         const p = after.players.find((x) => x.id === id);
         return p && p.status !== "folded";
       });
       if (alive.length <= 1) {
         return { street: "hand_over", reason: "only_one_player_left", lastStreet: "turn" };
+      }
+
+      // Check for showdown before advancing to next street
+      if (shouldEnterShowdown(after)) {
+        return toShowdown(after);
       }
 
       // Turn complete -> auto-advance to river_select
@@ -180,16 +215,23 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     if (action.kind !== "select_river") throw new Error("expected select_river");
     const riverState = selectRiverCard(state, action.card);
 
-    // Check actionable players
-    const actionable = countActionablePlayers(riverState.players);
-
-    // If only 1 player can act, hand is over
-    if (actionable === 1) {
+    // Check alive (non-folded) players
+    const alive = riverState.players.filter(p => p.status !== "folded");
+    if (alive.length <= 1) {
       return { street: "hand_over", reason: "only_one_player_left", lastStreet: "river" };
     }
 
-    // If 0 players can act, river betting is skipped and hand is over
-    if (actionable === 0) {
+    // Check actionable players
+    const actionable = countActionablePlayers(riverState.players);
+
+    // If 0 or 1 players can act and all others are allin, skip betting
+    // (betting is meaningless when only one player can act against all-in opponents)
+    const aliveAllin = alive.filter(p => p.status === "allin");
+    if (actionable <= 1 && aliveAllin.length === alive.length - actionable) {
+      const withNullActor = { ...riverState, actorId: null };
+      if (shouldEnterShowdown(withNullActor)) {
+        return toShowdown(withNullActor);
+      }
       return {
         street: "hand_over",
         reason: "street_complete_not_implemented_yet",
@@ -218,7 +260,12 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
         return { street: "hand_over", reason: "only_one_player_left", lastStreet: "river" };
       }
 
-      // River complete -> hand_over (showdown not yet implemented)
+      // River complete -> check for showdown
+      if (shouldEnterShowdown(after)) {
+        return toShowdown(after);
+      }
+
+      // Fallback to hand_over (should not reach here if showdown logic is correct)
       return {
         street: "hand_over",
         reason: "street_complete_not_implemented_yet",
@@ -227,6 +274,12 @@ export function applyHandAction(state: HandState, action: HandAction): HandState
     }
 
     return after;
+  }
+
+  // -------- showdown --------
+  if (state.street === "showdown") {
+    // Showdown state is terminal (no actions can be taken)
+    return state;
   }
 
   // -------- hand_over --------

@@ -1,4 +1,7 @@
-﻿/* =========================
+﻿import type { Pot } from "./sidepot";
+import { buildPotsFromCommitted } from "./sidepot";
+
+/* =========================
    BB ANTE (SINGLE) BASICS
 ========================= */
 
@@ -200,6 +203,20 @@ export type HandOverState = {
   lastStreet: "preflop" | "flop" | "turn" | "river";
 };
 
+export type ShowdownState = {
+  street: "showdown";
+  btnId: string;
+  sbId: string;
+  bbId: string;
+  chipUnit: number;
+  pot: number;
+  pots: Pot[];
+  board?: [string, string, string] | [string, string, string, string] | [string, string, string, string, string];
+  players: PlayerState[];
+  participants: string[];
+  lastStreet: "preflop" | "flop" | "turn" | "river";
+};
+
 export type PreflopState = {
   street: "preflop";
   btnId: string;
@@ -222,6 +239,7 @@ export type PreflopState = {
 
   players: PlayerState[];
   committed: Record<string, number>;
+  totalCommitted: Record<string, number>; // Hand-wide cumulative committed (includes ante, SB, BB, all actions)
 };
 
 export function countActionablePlayers(players: PlayerState[]): number {
@@ -320,6 +338,15 @@ export function initPreflopRound(input: {
   committed[input.sbId] = input.sb;
   committed[input.bbId] = input.bb;
 
+  // Initialize totalCommitted with SB, BB (ante is managed separately for sidepot calculation)
+  const totalCommitted: Record<string, number> = {};
+  for (const p of players) {
+    let total = 0;
+    if (p.id === input.sbId) total = input.sb;
+    else if (p.id === input.bbId) total = input.bb; // ante excluded from totalCommitted
+    totalCommitted[p.id] = total;
+  }
+
   const base: PreflopState = {
     street: "preflop",
     btnId: input.btnId,
@@ -338,6 +365,7 @@ export function initPreflopRound(input: {
 
     players,
     committed,
+    totalCommitted,
   };
 
   const first = getFirstPreflopActorId(base);
@@ -361,6 +389,7 @@ export function initPreflopRound(input: {
 export function applyAction(state: PreflopState, action: Action): PreflopState {
   const players = state.players.map((p) => ({ ...p }));
   const committed = { ...state.committed };
+  const totalCommitted = { ...state.totalCommitted };
 
   const actor = players.find((p) => p.id === action.actorId);
   if (!actor) throw new Error("actor not found");
@@ -376,6 +405,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
       ...state,
       players,
       committed,
+      totalCommitted,
       lastActorId: action.actorId,
       ...patch,
     };
@@ -403,6 +433,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     const paid = Math.max(0, Math.min(actor.stack, toCall));
     actor.stack -= paid;
     committed[action.actorId] = actorCommitted + paid;
+    totalCommitted[action.actorId] += paid;
     if (paid < toCall || actor.stack === 0) actor.status = "allin";
 
     // If caller goes all-in and lastToActId pointed to them, update to previous active player
@@ -419,6 +450,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
     const paid = Math.max(0, actor.stack);
     actor.stack = 0;
     committed[action.actorId] = actorCommitted + paid;
+    totalCommitted[action.actorId] += paid;
     actor.status = "allin";
 
     const newMax = Math.max(...Object.values(committed));
@@ -473,6 +505,7 @@ export function applyAction(state: PreflopState, action: Action): PreflopState {
 
   actor.stack -= due;
   committed[action.actorId] = actorCommitted + due;
+  totalCommitted[action.actorId] += due;
   if (actor.stack === 0) actor.status = "allin";
 
   // On raise: update lastAggressor and set lastToActId to player before raiser
@@ -618,6 +651,15 @@ export function startNextHand(input: {
   committed[sbId] = input.sb;
   committed[bbId] = input.bb;
 
+  // Initialize totalCommitted with SB, BB (ante is managed separately for sidepot calculation)
+  const totalCommitted: Record<string, number> = {};
+  for (const p of players) {
+    let total = 0;
+    if (p.id === sbId) total = input.sb;
+    else if (p.id === bbId) total = input.bb; // ante excluded from totalCommitted
+    totalCommitted[p.id] = total;
+  }
+
   const base: PreflopState = {
     street: "preflop",
     btnId: nextBtnId,
@@ -633,6 +675,7 @@ export function startNextHand(input: {
     lastToActId: bbId,
     players,
     committed,
+    totalCommitted,
   };
 
   const first = getFirstPreflopActorId(base);
@@ -652,7 +695,9 @@ export type FlopSelectState = {
   bbId: string;
   chipUnit: number;
   pot: number;
+  ante: number; // Carried forward for sidepot calculation
   players: PlayerState[];
+  totalCommitted: Record<string, number>;
 };
 
 export type FlopState = {
@@ -666,6 +711,7 @@ export type FlopState = {
 
   potAtStreetStart: number;
   pot: number;
+  ante: number; // Carried forward for sidepot calculation
   board: [string, string, string];
 
   lastRaiseSize: number;
@@ -678,6 +724,7 @@ export type FlopState = {
 
   players: PlayerState[];
   committed: Record<string, number>;
+  totalCommitted: Record<string, number>; // Hand-wide cumulative committed
 };
 
 function sumCommitted(map: Record<string, number>): number {
@@ -705,7 +752,9 @@ export function preflopToFlopSelect(state: PreflopState): FlopSelectState {
     bbId: state.bbId,
     chipUnit: state.chipUnit,
     pot,
+    ante: state.posted.ante,
     players: state.players.map((p) => ({ ...p })),
+    totalCommitted: { ...state.totalCommitted },
   };
 }
 
@@ -752,6 +801,7 @@ export function selectFlopCards(state: FlopSelectState, board: [string, string, 
     participants,
     potAtStreetStart: state.pot,
     pot: state.pot,
+    ante: state.ante,
     board,
     lastRaiseSize: 0,
     actorId,
@@ -760,6 +810,7 @@ export function selectFlopCards(state: FlopSelectState, board: [string, string, 
     lastToActId,
     players: state.players.map((p) => ({ ...p })),
     committed,
+    totalCommitted: { ...state.totalCommitted },
   };
 }
 
@@ -774,9 +825,11 @@ export type TurnSelectState = {
   bbId: string;
   chipUnit: number;
   pot: number;
+  ante: number; // Carried forward for sidepot calculation
   players: PlayerState[];
   board: [string, string, string];
   participants: string[];
+  totalCommitted: Record<string, number>;
 };
 
 export type TurnState = {
@@ -790,6 +843,7 @@ export type TurnState = {
 
   potAtStreetStart: number;
   pot: number;
+  ante: number; // Carried forward for sidepot calculation
   board: [string, string, string, string];
 
   lastRaiseSize: number;
@@ -801,6 +855,7 @@ export type TurnState = {
 
   players: PlayerState[];
   committed: Record<string, number>;
+  totalCommitted: Record<string, number>;
 };
 
 export type RiverSelectState = {
@@ -810,9 +865,11 @@ export type RiverSelectState = {
   bbId: string;
   chipUnit: number;
   pot: number;
+  ante: number; // Carried forward for sidepot calculation
   players: PlayerState[];
   board: [string, string, string, string];
   participants: string[];
+  totalCommitted: Record<string, number>;
 };
 
 export type RiverState = {
@@ -826,6 +883,7 @@ export type RiverState = {
 
   potAtStreetStart: number;
   pot: number;
+  ante: number; // Carried forward for sidepot calculation
   board: [string, string, string, string, string];
 
   lastRaiseSize: number;
@@ -837,6 +895,7 @@ export type RiverState = {
 
   players: PlayerState[];
   committed: Record<string, number>;
+  totalCommitted: Record<string, number>; // Hand-wide cumulative committed
 };
 
 export function flopToTurnSelect(state: FlopState): TurnSelectState {
@@ -848,9 +907,11 @@ export function flopToTurnSelect(state: FlopState): TurnSelectState {
     bbId: state.bbId,
     chipUnit: state.chipUnit,
     pot: state.pot,
+    ante: state.ante,
     players: state.players.map((p) => ({ ...p })),
     board: state.board,
     participants: [...state.participants],
+    totalCommitted: { ...state.totalCommitted },
   };
 }
 
@@ -882,6 +943,7 @@ export function selectTurnCard(state: TurnSelectState, card: string): TurnState 
 
     potAtStreetStart: state.pot,
     pot: state.pot,
+    ante: state.ante,
     board: [state.board[0], state.board[1], state.board[2], card],
 
     lastRaiseSize: 0,
@@ -893,6 +955,7 @@ export function selectTurnCard(state: TurnSelectState, card: string): TurnState 
 
     players: state.players.map((p) => ({ ...p })),
     committed,
+    totalCommitted: { ...state.totalCommitted },
   };
 }
 
@@ -905,9 +968,11 @@ export function turnToRiverSelect(state: TurnState): RiverSelectState {
     bbId: state.bbId,
     chipUnit: state.chipUnit,
     pot: state.pot,
+    ante: state.ante,
     players: state.players.map((p) => ({ ...p })),
     board: state.board,
     participants: [...state.participants],
+    totalCommitted: { ...state.totalCommitted },
   };
 }
 
@@ -939,6 +1004,7 @@ export function selectRiverCard(state: RiverSelectState, card: string): RiverSta
 
     potAtStreetStart: state.pot,
     pot: state.pot,
+    ante: state.ante,
     board: [state.board[0], state.board[1], state.board[2], state.board[3], card],
 
     lastRaiseSize: 0,
@@ -950,6 +1016,7 @@ export function selectRiverCard(state: RiverSelectState, card: string): RiverSta
 
     players: state.players.map((p) => ({ ...p })),
     committed,
+    totalCommitted: { ...state.totalCommitted },
   };
 }
 
@@ -1005,9 +1072,26 @@ function isBettingRoundCompletePostflop(state: PostflopState): boolean {
     return !!state.lastToActId && state.lastActorId === state.lastToActId;
   }
 
-  // Bet exists: complete when action returns to last aggressor
-  if (state.lastAggressorId && state.actorId === state.lastAggressorId) {
-    return true;
+  // Bet exists: check if all actionable players have matched the bet
+  const toCall = deriveToCallMapPostflop(state);
+  const allMatched = state.players.every((p) => {
+    if (p.status === "folded" || p.status === "allin") return true;
+    return (toCall[p.id] ?? 0) === 0;
+  });
+
+  if (!allMatched) return false;
+
+  // All actionable players have matched. Now check completion conditions:
+  if (state.lastAggressorId) {
+    const aggressor = state.players.find((p) => p.id === state.lastAggressorId);
+    // If aggressor is allin, betting is complete (no one can raise against them)
+    if (aggressor?.status === "allin") {
+      return true;
+    }
+    // If aggressor is still active, complete when action returns to them
+    if (state.actorId === state.lastAggressorId) {
+      return true;
+    }
   }
 
   return false;
@@ -1030,6 +1114,7 @@ function getNextActorIdPostflop(state: PostflopState, currentActorId: string): s
 export function applyPostflopAction<S extends PostflopState>(state: S, action: PostflopAction): S {
   const players = state.players.map((p) => ({ ...p }));
   const committed = { ...state.committed };
+  const totalCommitted = { ...state.totalCommitted };
 
   const actor = players.find((p) => p.id === action.actorId);
   if (!actor) throw new Error("actor not found");
@@ -1042,23 +1127,25 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
 
   if (action.type === "fold") {
     actor.status = "folded";
-    return { ...state, players, committed, lastActorId: action.actorId } as S;
+    return { ...state, players, committed, totalCommitted, lastActorId: action.actorId } as S;
   }
 
   if (action.type === "check") {
     if (toCall !== 0) throw new Error("cannot check when toCall > 0");
-    return { ...state, players, committed, lastActorId: action.actorId } as S;
+    return { ...state, players, committed, totalCommitted, lastActorId: action.actorId } as S;
   }
 
   if (action.type === "call") {
     const paid = Math.max(0, Math.min(actor.stack, toCall));
     actor.stack -= paid;
     committed[action.actorId] = actorCommitted + paid;
+    totalCommitted[action.actorId] += paid;
     if (paid < toCall || actor.stack === 0) actor.status = "allin";
     return {
       ...state,
       players,
       committed,
+      totalCommitted,
       pot: state.pot + paid,
       lastActorId: action.actorId,
     } as S;
@@ -1068,6 +1155,7 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
     const paid = Math.max(0, actor.stack);
     actor.stack = 0;
     committed[action.actorId] = actorCommitted + paid;
+    totalCommitted[action.actorId] += paid;
     actor.status = "allin";
 
     const newMax = Math.max(...Object.values(committed));
@@ -1081,6 +1169,7 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
       ...state,
       players,
       committed,
+      totalCommitted,
       pot: state.pot + paid,
       lastRaiseSize,
       lastAggressorId,
@@ -1096,12 +1185,14 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
 
     actor.stack -= target;
     committed[action.actorId] = target;
+    totalCommitted[action.actorId] += target;
     if (actor.stack === 0) actor.status = "allin";
 
     return {
       ...state,
       players,
       committed,
+      totalCommitted,
       pot: state.pot + target,
       lastRaiseSize: target,
       lastAggressorId: action.actorId,
@@ -1123,12 +1214,14 @@ export function applyPostflopAction<S extends PostflopState>(state: S, action: P
 
   actor.stack -= due;
   committed[action.actorId] = actorCommitted + due;
+  totalCommitted[action.actorId] += due;
   if (actor.stack === 0) actor.status = "allin";
 
   return {
     ...state,
     players,
     committed,
+    totalCommitted,
     pot: state.pot + due,
     lastRaiseSize: raiseSize,
     lastAggressorId: action.actorId,
@@ -1149,6 +1242,12 @@ export function applyPostflopActionAndAdvance<S extends PostflopState>(state: S,
 
   // compute next actor first (so completion can use actorId if needed)
   const next = getNextActorIdPostflop(after, action.actorId);
+
+  // If no next actor (all remaining players are folded/allin), betting round is complete
+  if (next === null) {
+    return { ...after, actorId: null } as S;
+  }
+
   const withNext = { ...after, actorId: next } as S;
 
   if (isBettingRoundCompletePostflop(withNext)) {
@@ -1156,6 +1255,111 @@ export function applyPostflopActionAndAdvance<S extends PostflopState>(state: S,
   }
 
   return withNext;
+}
+
+/* =========================
+   SHOWDOWN TRANSITIONS
+========================= */
+
+export function toShowdown(
+  state: PreflopState | FlopState | TurnState | RiverState
+): ShowdownState {
+  const lastStreet = state.street as "preflop" | "flop" | "turn" | "river";
+
+  let pot: number;
+  let board: ShowdownState["board"];
+  let participants: string[];
+
+  if (state.street === "preflop") {
+    // Compute total pot from preflop
+    const sumC = Object.values(state.committed).reduce((a, b) => a + b, 0);
+    const posted = state.posted.sb + state.posted.bb;
+    const extra = Math.max(0, sumC - posted);
+    pot = state.potAtStreetStart + extra;
+    board = undefined;
+    participants = state.players
+      .filter((p) => p.status !== "folded")
+      .map((p) => p.id);
+  } else {
+    // Postflop states (flop/turn/river)
+    pot = state.pot;
+    board = state.board;
+    // Filter out folded players from participants
+    participants = state.participants.filter((id) => {
+      const p = state.players.find((x) => x.id === id);
+      return p && p.status !== "folded";
+    });
+  }
+
+  // Generate pots from totalCommitted
+  const potsInput = state.players.map((p) => ({
+    id: p.id,
+    committed: state.totalCommitted[p.id] ?? 0,
+    status: p.status,
+  }));
+  const rawPots = buildPotsFromCommitted(potsInput);
+
+  // Merge pots with the same eligiblePlayerIds (e.g., when a player folds, their contribution
+  // should not create a separate pot if the remaining eligible players are the same)
+  const mergedPots: Pot[] = [];
+  for (const pot of rawPots) {
+    const eligibleKey = [...pot.eligiblePlayerIds].sort().join(",");
+    const existing = mergedPots.find(
+      (p) => [...p.eligiblePlayerIds].sort().join(",") === eligibleKey
+    );
+    if (existing) {
+      existing.amount += pot.amount;
+      // Merge contributorPlayerIds (union)
+      for (const id of pot.contributorPlayerIds) {
+        if (!existing.contributorPlayerIds.includes(id)) {
+          existing.contributorPlayerIds.push(id);
+        }
+      }
+    } else {
+      mergedPots.push({ ...pot, contributorPlayerIds: [...pot.contributorPlayerIds] });
+    }
+  }
+
+  // Copy players for potential stack adjustments
+  const adjustedPlayers = state.players.map((p) => ({ ...p }));
+
+  // Return uncalled bets: if a pot has only 1 eligible player, return it to their stack
+  // This happens when one player bet/raised more than others could match
+  const finalPots: Pot[] = [];
+  for (const pot of mergedPots) {
+    if (pot.eligiblePlayerIds.length === 1) {
+      // Only one player is eligible for this pot, return it to their stack
+      const playerId = pot.eligiblePlayerIds[0];
+      const player = adjustedPlayers.find((p) => p.id === playerId);
+      if (player) {
+        player.stack += pot.amount;
+      }
+      // Don't add this pot to finalPots
+    } else {
+      finalPots.push(pot);
+    }
+  }
+  const pots = finalPots;
+
+  // Add ante to main pot (ante is managed separately from totalCommitted)
+  const ante = state.street === "preflop" ? state.posted.ante : state.ante;
+  if (ante > 0 && pots.length > 0) {
+    pots[0].amount += ante;
+  }
+
+  return {
+    street: "showdown",
+    btnId: state.btnId,
+    sbId: state.sbId,
+    bbId: state.bbId,
+    chipUnit: state.chipUnit,
+    pot,
+    pots,
+    board,
+    players: adjustedPlayers,
+    participants,
+    lastStreet,
+  };
 }
 
 

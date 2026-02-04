@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { initPreflopRound } from "../rules";
-import { applyHandAction } from "../hand";
+import { applyHandAction, type HandState } from "../hand";
+import type { FlopState, TurnState, RiverState } from "../rules";
 
 describe("Full street transition: preflop -> flop -> turn -> river -> hand_over", () => {
   it("should transition through all streets with check/check on each postflop street", () => {
     // Start with heads-up for simplicity
-    let state = initPreflopRound({
+    let state: HandState = initPreflopRound({
       players: [
         { id: "BTN", stack: 5000 },
         { id: "SB", stack: 5000 },
@@ -35,13 +36,15 @@ describe("Full street transition: preflop -> flop -> turn -> river -> hand_over"
     // Select flop cards
     state = applyHandAction(state, { kind: "select_flop", board: ["As", "Kd", "Qc"] });
     expect(state.street).toBe("flop");
-    expect(state.board).toEqual(["As", "Kd", "Qc"]);
-    expect(state.actorId).toBe("SB"); // SB acts first postflop
+    const flopState1 = state as FlopState;
+    expect(flopState1.board).toEqual(["As", "Kd", "Qc"]);
+    expect(flopState1.actorId).toBe("SB"); // SB acts first postflop
 
     // Flop: check/check
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "SB" });
     expect(state.street).toBe("flop");
-    expect(state.actorId).toBe("BB");
+    const flopState2 = state as FlopState;
+    expect(flopState2.actorId).toBe("BB");
 
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "BB" });
     expect(state.street).toBe("turn_select");
@@ -49,13 +52,15 @@ describe("Full street transition: preflop -> flop -> turn -> river -> hand_over"
     // Select turn card
     state = applyHandAction(state, { kind: "select_turn", card: "Jh" });
     expect(state.street).toBe("turn");
-    expect(state.board).toEqual(["As", "Kd", "Qc", "Jh"]);
-    expect(state.actorId).toBe("SB");
+    const turnState1 = state as TurnState;
+    expect(turnState1.board).toEqual(["As", "Kd", "Qc", "Jh"]);
+    expect(turnState1.actorId).toBe("SB");
 
     // Turn: check/check
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "SB" });
     expect(state.street).toBe("turn");
-    expect(state.actorId).toBe("BB");
+    const turnState2 = state as TurnState;
+    expect(turnState2.actorId).toBe("BB");
 
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "BB" });
     expect(state.street).toBe("river_select");
@@ -63,20 +68,22 @@ describe("Full street transition: preflop -> flop -> turn -> river -> hand_over"
     // Select river card
     state = applyHandAction(state, { kind: "select_river", card: "9d" });
     expect(state.street).toBe("river");
-    expect(state.board).toEqual(["As", "Kd", "Qc", "Jh", "9d"]);
-    expect(state.actorId).toBe("SB");
+    const riverState1 = state as RiverState;
+    expect(riverState1.board).toEqual(["As", "Kd", "Qc", "Jh", "9d"]);
+    expect(riverState1.actorId).toBe("SB");
 
-    // River: check/check -> hand_over
+    // River: check/check -> showdown
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "SB" });
     expect(state.street).toBe("river");
-    expect(state.actorId).toBe("BB");
+    const riverState2 = state as RiverState;
+    expect(riverState2.actorId).toBe("BB");
 
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "BB" });
-    expect(state.street).toBe("hand_over");
+    expect(state.street).toBe("showdown");
   });
 
   it("should transition through all streets with betting action", () => {
-    let state = initPreflopRound({
+    let state: HandState = initPreflopRound({
       players: [
         { id: "BTN", stack: 5000 },
         { id: "SB", stack: 5000 },
@@ -100,12 +107,14 @@ describe("Full street transition: preflop -> flop -> turn -> river -> hand_over"
     // Select flop
     state = applyHandAction(state, { kind: "select_flop", board: ["2h", "3s", "4c"] });
     expect(state.street).toBe("flop");
-    expect(state.actorId).toBe("BB"); // BB first (SB folded)
+    const flopState3 = state as FlopState;
+    expect(flopState3.actorId).toBe("BB"); // BB first (SB folded)
 
     // Flop: BB bets 400, BTN calls
     state = applyHandAction(state, { kind: "postflop", type: "betTo", actorId: "BB", amount: 400 });
     expect(state.street).toBe("flop");
-    expect(state.actorId).toBe("BTN");
+    const flopState4 = state as FlopState;
+    expect(flopState4.actorId).toBe("BTN");
 
     state = applyHandAction(state, { kind: "postflop", type: "call", actorId: "BTN" });
     expect(state.street).toBe("turn_select");
@@ -113,13 +122,15 @@ describe("Full street transition: preflop -> flop -> turn -> river -> hand_over"
     // Select turn
     state = applyHandAction(state, { kind: "select_turn", card: "5d" });
     expect(state.street).toBe("turn");
-    expect(state.board.length).toBe(4);
-    expect(state.actorId).toBe("BB"); // Verify BB is first actor on turn
+    const turnState3 = state as TurnState;
+    expect(turnState3.board.length).toBe(4);
+    expect(turnState3.actorId).toBe("BB"); // Verify BB is first actor on turn
 
     // Turn: BB checks, BTN checks
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "BB" });
     expect(state.street).toBe("turn");
-    expect(state.actorId).toBe("BTN");
+    const turnState4 = state as TurnState;
+    expect(turnState4.actorId).toBe("BTN");
 
     state = applyHandAction(state, { kind: "postflop", type: "check", actorId: "BTN" });
     expect(state.street).toBe("river_select");
@@ -127,19 +138,21 @@ describe("Full street transition: preflop -> flop -> turn -> river -> hand_over"
     // Select river
     state = applyHandAction(state, { kind: "select_river", card: "6h" });
     expect(state.street).toBe("river");
-    expect(state.board.length).toBe(5);
+    const riverState3 = state as RiverState;
+    expect(riverState3.board.length).toBe(5);
 
     // River: BB bets 1200, BTN calls -> hand_over
     state = applyHandAction(state, { kind: "postflop", type: "betTo", actorId: "BB", amount: 1200 });
     expect(state.street).toBe("river");
-    expect(state.actorId).toBe("BTN");
+    const riverState4 = state as RiverState;
+    expect(riverState4.actorId).toBe("BTN");
 
     state = applyHandAction(state, { kind: "postflop", type: "call", actorId: "BTN" });
     expect(state.street).toBe("hand_over");
   });
 
   it("should handle early termination when all but one player fold preflop", () => {
-    let state = initPreflopRound({
+    let state: HandState = initPreflopRound({
       players: [
         { id: "BTN", stack: 5000 },
         { id: "SB", stack: 5000 },
@@ -163,7 +176,7 @@ describe("Full street transition: preflop -> flop -> turn -> river -> hand_over"
   });
 
   it("should handle early termination when player goes all-in and others fold on flop", () => {
-    let state = initPreflopRound({
+    let state: HandState = initPreflopRound({
       players: [
         { id: "BTN", stack: 500 },
         { id: "SB", stack: 5000 },

@@ -72,6 +72,7 @@ export function ActionButtons({
   // Preflop actions
   if (street === "preflop") {
     const allInAmount = actorStack + actorCommitted;
+    const callAmount = Math.min(toCall, actorStack);
     return (
       <div className="flex flex-col gap-2">
         <h3 className="font-semibold">Preflop Actions</h3>
@@ -94,7 +95,7 @@ export function ActionButtons({
             }
             className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
           >
-            {toCall > 0 ? `Call ${toCall}` : "Check"}
+            {toCall > 0 ? `Call ${callAmount}` : "Check"}
           </button>
           {actorStack + actorCommitted >= minRaiseTo && (
             <button
@@ -131,6 +132,7 @@ export function ActionButtons({
   // Postflop actions (flop/turn/river)
   if (street === "flop" || street === "turn" || street === "river") {
     const allInAmount = actorStack + actorCommitted;
+    const callAmount = Math.min(toCall, actorStack);
 
     return (
       <div className="flex flex-col gap-2">
@@ -156,7 +158,7 @@ export function ActionButtons({
             }
             className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
           >
-            {toCall > 0 ? `Call ${toCall}` : "Check"}
+            {toCall > 0 ? `Call ${callAmount}` : "Check"}
           </button>
           {toCall === 0 && actorStack + actorCommitted >= minBetTo && (
             <button

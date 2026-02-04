@@ -36,7 +36,7 @@ export function usePokerHand(state: HandState | null) {
   // Get current actor ID
   const currentActorId = useMemo((): string | null => {
     if (!state) return null;
-    if (state.street === "hand_over") return null;
+    if (state.street === "hand_over" || state.street === "showdown") return null;
     if (state.street === "flop_select" || state.street === "turn_select" || state.street === "river_select") {
       return null;
     }
@@ -140,14 +140,14 @@ export function usePokerHand(state: HandState | null) {
   // Get players view model
   const playersVM = useMemo((): PlayerVM[] => {
     if (!state) return [];
-    if (state.street === "hand_over") return [];
+    if (state.street === "hand_over" || state.street === "showdown") return [];
 
     if (state.street === "preflop") {
       const s = state as PreflopState;
       return s.players.map((p) => ({
         id: p.id,
         stack: p.stack,
-        status: p.status,
+        status: p.status ?? "active",
         committed: s.committed[p.id] ?? 0,
       }));
     }
@@ -157,7 +157,7 @@ export function usePokerHand(state: HandState | null) {
       return s.players.map((p) => ({
         id: p.id,
         stack: p.stack,
-        status: p.status,
+        status: p.status ?? "active",
         committed: s.committed[p.id] ?? 0,
       }));
     }
@@ -167,7 +167,8 @@ export function usePokerHand(state: HandState | null) {
       return state.players.map((p) => ({
         id: p.id,
         stack: p.stack,
-        status: p.status,
+        status: p.status ?? "active",
+        committed: 0,
       }));
     }
 
